@@ -1,0 +1,19 @@
+[package]
+name = "sindri"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ratatui = "0.30.2"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+tempfile = "3"
+libc = "0.2"
+shlex = "1"
+reqwest = { version = "0.13", features = ["blocking", "json"] }
+serde_json = "1"
+base64 = "0.22"
+crypto_box = { version = "0.9.1", features = ["seal"] }
+zeroize = "1"
+git2 = { version = "0.21", default-features = false }
+serde_yaml_ng = "0.10"
