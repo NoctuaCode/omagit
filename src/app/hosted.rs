@@ -114,7 +114,6 @@ enum Event {
     Detail(Detail),
     BranchGraph(Vec<String>),
     Protection(usize, BranchProtection),
-    SettingsAvailable(bool),
     Applied(Mutation),
     OpenLocal(PathBuf),
 }
@@ -142,6 +141,7 @@ pub(super) struct Hosted {
     view: View,
     tab: Tab,
     settings_available: bool,
+    settings_probe: Option<Receiver<bool>>,
     layout: DiffLayout,
     filter: String,
     filters: Vec<(Tab, String)>,
@@ -233,6 +233,7 @@ impl Hosted {
             view,
             tab: Tab::Commits,
             settings_available: false,
+            settings_probe: None,
             layout,
             filter: String::new(),
             filters: Vec::new(),
@@ -318,13 +319,29 @@ impl Hosted {
         self.write_pending
     }
 
+    pub(super) fn abandon_pending_read(&mut self) -> bool {
+        !self.write_pending && self.busy.take().is_some()
+    }
+
     pub(super) fn update(&mut self) -> (bool, Exit) {
+        let settings_changed = match self.settings_probe.as_ref().map(Receiver::try_recv) {
+            Some(Ok(available)) => {
+                self.settings_probe = None;
+                self.settings_available = available;
+                available
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.settings_probe = None;
+                false
+            }
+            _ => false,
+        };
         let Some(job) = &self.busy else {
-            return (false, Exit::Stay);
+            return (settings_changed, Exit::Stay);
         };
         let result = match job.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return (false, Exit::Stay),
+            Err(TryRecvError::Empty) => return (settings_changed, Exit::Stay),
             Err(TryRecvError::Disconnected) => {
                 Err("Worker stopped; operation outcome is unknown".into())
             }
@@ -398,10 +415,6 @@ impl Hosted {
                 }
                 self.detail_requested = false;
                 self.load_detail();
-            }
-            Ok(Event::SettingsAvailable(available)) => {
-                self.settings_available = available;
-                self.load_page();
             }
             Ok(Event::Applied(result)) => {
                 self.problem = match result {
@@ -775,14 +788,17 @@ impl Hosted {
                 self.filter.clear();
                 self.filters.clear();
                 self.clear_selection();
-                self.work(move || {
+                let (send, receive) = mpsc::channel();
+                thread::spawn(move || {
                     let client = &ctx.session.client;
                     let available = client.protected_branches(&ctx.project).is_ok()
                         || client.variables(&ctx.project).is_ok()
                         || matches!(ctx.session.kind, ProviderKind::GitHub)
                             && client.secrets(&ctx.project).is_ok();
-                    Ok(Event::SettingsAvailable(available))
+                    let _ = send.send(available);
                 });
+                self.settings_probe = Some(receive);
+                self.load_page();
             }
             View::Project(_, _) => self.focus = true,
             View::LocalReviews | View::CheckoutProjects => {}
@@ -976,11 +992,19 @@ impl Hosted {
         if self.picking() {
             return self.picker_key(key);
         }
+        if let Some(forward) = self.tab_direction(key) {
+            self.switch_tab(forward);
+            return Exit::Stay;
+        }
         if self.busy.is_some() {
             return if self.write_pending {
                 Exit::Stay
             } else {
                 match key {
+                    KeyCode::Esc if self.focus => {
+                        self.focus = false;
+                        Exit::Stay
+                    }
                     KeyCode::Char(':') => Exit::Command,
                     KeyCode::Char('q') => return Exit::Quit,
                     KeyCode::Esc if !self.local_reviews => Exit::Picker,
@@ -1045,8 +1069,6 @@ impl Hosted {
             KeyCode::Esc if self.focus => self.focus = false,
             KeyCode::Esc if !self.local_reviews => return Exit::Picker,
             KeyCode::Enter => self.open_selected(),
-            KeyCode::Right | KeyCode::Char('l') if !self.focus => self.switch_tab(true),
-            KeyCode::Left | KeyCode::Char('h') if !self.focus => self.switch_tab(false),
             KeyCode::Right | KeyCode::Char('l') => self.scroll.1 = self.scroll.1.saturating_add(1),
             KeyCode::Left | KeyCode::Char('h') => self.scroll.1 = self.scroll.1.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j')
@@ -2259,6 +2281,49 @@ mod popup_tests {
         let hosted = draw(&mut app);
         assert!(hosted[0].contains("[Commits]") && hosted[0].contains("team/hosted-project"));
         assert!(!hosted.iter().any(|row| row.contains("Fuzzy find")));
+    }
+
+    #[test]
+    fn tab_switch_discards_pending_read_but_preserves_write() {
+        let (client, project) = crate::provider::popup_fixture();
+        let ctx = Context {
+            session: Session {
+                client: Arc::new(client),
+                actor: Actor {
+                    id: 1,
+                    login: "demo".into(),
+                },
+                kind: ProviderKind::GitHub,
+                host: "github.example".into(),
+            },
+            project,
+        };
+        let mut hosted = Hosted::new_view(
+            PathBuf::from("/checkout"),
+            None,
+            DiffLayout::default(),
+            View::Project(ctx, None),
+        );
+        let (send, receive) = mpsc::channel();
+        hosted.busy = Some(receive);
+        hosted.write_pending = true;
+        hosted.key(KeyCode::Left);
+        assert!(hosted.tab == Tab::Commits);
+        send.send(Err("Write result".into())).unwrap();
+        hosted.update();
+        assert_eq!(hosted.problem, "Write result");
+
+        let (send, receive) = mpsc::channel();
+        hosted.busy = Some(receive);
+        let (settings, probe) = mpsc::channel();
+        hosted.settings_probe = Some(probe);
+        hosted.key(KeyCode::Char('h'));
+        assert!(hosted.tab == Tab::Status);
+        assert!(send.send(Err("Old tab result".into())).is_err());
+        settings.send(true).unwrap();
+        assert!(hosted.update().0);
+        assert!(hosted.tabs().contains(&Tab::Settings));
+        assert!(hosted.problem.is_empty());
     }
 
     #[test]

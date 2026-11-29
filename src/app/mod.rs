@@ -823,6 +823,22 @@ impl App {
         };
         self.filters
             .insert((root.clone(), self.tab), filter.to_owned());
+        if tab != self.tab {
+            match self.tab {
+                Tab::Status => self.loading = None,
+                Tab::Reviews => {
+                    if self
+                        .reviews
+                        .as_mut()
+                        .is_some_and(hosted::Hosted::abandon_pending_read)
+                    {
+                        self.reviews = None;
+                    }
+                }
+                _ if matches!(tab, Tab::Status | Tab::Reviews) => self.browse = Browse::default(),
+                _ => {}
+            }
+        }
         self.tab = tab;
         let filter = self
             .filters
