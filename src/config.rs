@@ -65,9 +65,13 @@ pub(crate) fn directory() -> Option<PathBuf> {
         .map(|base| base.join("sindri"))
 }
 
+pub(crate) fn path() -> Option<PathBuf> {
+    directory().map(|dir| dir.join("config.toml"))
+}
+
 impl Config {
     pub(crate) fn load() -> io::Result<Self> {
-        let Some(path) = directory().map(|dir| dir.join("config.toml")) else {
+        let Some(path) = path() else {
             return Ok(Self::default());
         };
         match fs::read_to_string(&path) {

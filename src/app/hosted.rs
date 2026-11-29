@@ -89,6 +89,7 @@ enum Page {
 
 enum View {
     LocalReviews,
+    CheckoutProjects,
     Profiles,
     Projects(Session, Vec<Project>),
     Project(Context, Option<Page>),
@@ -101,6 +102,7 @@ struct Detail {
 }
 
 enum Event {
+    CheckoutProjectsUnavailable(String),
     Profiles(Vec<(String, ProviderProfile)>, String),
     LocalReviews(Context, Vec<Review>),
     Projects {
@@ -127,6 +129,8 @@ struct Prompt {
 
 pub(super) enum Exit {
     Stay,
+    Command,
+    ProjectUnavailable(String),
     Picker,
     Quit,
     Local(PathBuf),
@@ -166,11 +170,46 @@ pub(super) struct Hosted {
 impl Hosted {
     pub(super) fn new(launch: PathBuf, local: Option<PathBuf>, layout: DiffLayout) -> Self {
         let mut hosted = Self::new_view(launch, local, layout, View::Profiles);
-        hosted.work(|| {
+        hosted.load_profiles();
+        hosted
+    }
+
+    pub(super) fn checkout_projects(launch: PathBuf, root: PathBuf, layout: DiffLayout) -> Self {
+        let mut hosted = Self::new_view(launch, Some(root.clone()), layout, View::CheckoutProjects);
+        hosted.work(move || {
+            let projects = checkout_profile(&root)
+                .and_then(|profile| connect(&profile))
+                .and_then(|session| {
+                    let page = session.client.projects_page(1).map_err(err)?;
+                    Ok(Event::Projects {
+                        session,
+                        page,
+                        append: false,
+                    })
+                });
+            Ok(projects.unwrap_or_else(Event::CheckoutProjectsUnavailable))
+        });
+        hosted
+    }
+
+    pub(super) fn projects(&self) -> Option<Self> {
+        let session = self.context()?.session.clone();
+        let mut hosted = Self::new_view(
+            self.launch.clone(),
+            self.local.clone(),
+            self.layout,
+            View::Projects(session, Vec::new()),
+        );
+        hosted.next_project_page = Some(1);
+        hosted.next_projects_page();
+        Some(hosted)
+    }
+
+    fn load_profiles(&mut self) {
+        self.work(|| {
             let (profiles, warning) = profiles();
             Ok(Event::Profiles(profiles, warning))
         });
-        hosted
     }
 
     pub(super) fn local_reviews(
@@ -237,7 +276,10 @@ impl Hosted {
     }
 
     pub(super) fn picking(&self) -> bool {
-        matches!(self.view, View::Profiles | View::Projects(..))
+        matches!(
+            self.view,
+            View::Profiles | View::CheckoutProjects | View::Projects(..)
+        )
     }
 
     pub(super) fn filter(&self) -> &str {
@@ -290,6 +332,9 @@ impl Hosted {
         self.busy = None;
         self.write_pending = false;
         match result {
+            Ok(Event::CheckoutProjectsUnavailable(problem)) => {
+                return (true, Exit::ProjectUnavailable(problem));
+            }
             Ok(Event::Profiles(profiles, warning)) => {
                 self.profiles = profiles
                     .into_iter()
@@ -384,7 +429,7 @@ impl Hosted {
 
     fn rows(&self) -> Vec<String> {
         match &self.view {
-            View::LocalReviews => Vec::new(),
+            View::LocalReviews | View::CheckoutProjects => Vec::new(),
             View::Profiles => self
                 .profiles
                 .iter()
@@ -740,7 +785,7 @@ impl Hosted {
                 });
             }
             View::Project(_, _) => self.focus = true,
-            View::LocalReviews => {}
+            View::LocalReviews | View::CheckoutProjects => {}
         }
     }
 
@@ -873,12 +918,13 @@ impl Hosted {
 
     fn picker_key(&mut self, key: KeyCode) -> Exit {
         match key {
-            KeyCode::Esc | KeyCode::F(2) if matches!(self.view, View::Projects(..)) => {
-                self.busy = None;
-                self.view = View::Profiles;
-                self.filter.clear();
-                self.problem.clear();
-                self.clear_selection();
+            KeyCode::Esc
+                if matches!(self.view, View::Projects(..)) && !self.profiles.is_empty() =>
+            {
+                self.show_profiles();
+            }
+            KeyCode::F(2) if matches!(self.view, View::Projects(..) | View::CheckoutProjects) => {
+                self.show_profiles();
             }
             KeyCode::Esc => return Exit::Picker,
             KeyCode::Enter if self.busy.is_none() => self.open_selected(),
@@ -895,6 +941,17 @@ impl Hosted {
             _ => {}
         }
         Exit::Stay
+    }
+
+    fn show_profiles(&mut self) {
+        self.busy = None;
+        self.view = View::Profiles;
+        self.filter.clear();
+        self.problem.clear();
+        self.clear_selection();
+        if self.profiles.is_empty() {
+            self.load_profiles();
+        }
     }
 
     fn move_list(&mut self, forward: bool) {
@@ -924,7 +981,7 @@ impl Hosted {
                 Exit::Stay
             } else {
                 match key {
-                    KeyCode::Char(':') => return Exit::Picker,
+                    KeyCode::Char(':') => Exit::Command,
                     KeyCode::Char('q') => return Exit::Quit,
                     KeyCode::Esc if !self.local_reviews => Exit::Picker,
                     _ => Exit::Stay,
@@ -982,7 +1039,7 @@ impl Hosted {
         }
         match key {
             KeyCode::Char('q') => return Exit::Quit,
-            KeyCode::Char(':') => return Exit::Picker,
+            KeyCode::Char(':') => return Exit::Command,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('/') => self.editing_filter = Some(self.filter.clone()),
             KeyCode::Esc if self.focus => self.focus = false,
@@ -1046,6 +1103,11 @@ impl Hosted {
 
     pub(super) fn draw_picker(&mut self, frame: &mut Frame) {
         let (title, empty, hint) = match &self.view {
+            View::CheckoutProjects => (
+                " Open project on current host ".into(),
+                "No projects on this host",
+                "F2 Hosts · Esc Local projects",
+            ),
             View::Profiles => (
                 " Choose host ".into(),
                 "No configured hosts",
@@ -1108,7 +1170,7 @@ impl Hosted {
                 .areas(body);
         let (title, list_title) = match &self.view {
             View::LocalReviews => (local_title.unwrap_or_default(), " MR/PR "),
-            View::Profiles | View::Projects(..) => return,
+            View::Profiles | View::CheckoutProjects | View::Projects(..) => return,
             View::Project(ctx, _) => {
                 let title = local_title.unwrap_or_else(|| {
                     let mut title = Line::from(
@@ -1216,13 +1278,13 @@ impl Hosted {
         } else if !self.problem.is_empty() {
             self.problem.clone()
         } else if self.busy.is_some() {
-            " Waiting for provider…   h/l Tabs   : Projects".into()
+            " Waiting for provider…   h/l Tabs   : Commands".into()
         } else if self.tab == Tab::Commits && self.focus && self.show_diff {
             " j/k Scroll   [/] Hunk   {/} File   Tab Commit details   Esc Commits   ? Help".into()
         } else if self.tab == Tab::Branches && self.focus {
             " j/k Select commit   h/l Scroll horizontally   Esc Branches   ? Help".into()
         } else {
-            " j/k Move  h/l Tabs  Enter Focus  F4 Settings  / Filter loaded  r Refresh  ? Help  : Projects"
+            " j/k Move  h/l Tabs  Enter Focus  F4 Settings  / Filter loaded  r Refresh  ? Help  : Commands"
                 .into()
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
@@ -1247,7 +1309,7 @@ impl Hosted {
                 frame,
                 " Hosted keybindings ",
                 format!(
-                    "{keys}\n\nj/k Move · h/l Tabs or horizontal scroll\nEnter Focus · Esc Back · / Filter · : Projects · F4 Settings"
+                    "{keys}\n\nj/k Move · h/l Tabs or horizontal scroll\nEnter Focus · Esc Back · / Filter · : Commands · F4 Settings"
                 ),
             );
         }
@@ -1335,7 +1397,33 @@ fn connect(profile: &ProviderProfile) -> Result<Session, String> {
     })
 }
 
+fn checkout_profile(root: &Path) -> Result<ProviderProfile, String> {
+    let (profiles, targets) = remote_targets(root)?;
+    let Some(&(index, _)) = targets.first() else {
+        return Err("No remote matches a configured host. F2 chooses a host.".into());
+    };
+    if !targets.iter().all(|(other, _)| *other == index) {
+        return Err("Multiple hosts or profiles match. F2 chooses a host.".into());
+    }
+    Ok(profiles[index].1.clone())
+}
+
+type RemoteTargets = (Vec<(String, ProviderProfile)>, Vec<(usize, String)>);
+
 fn review_target(root: &Path) -> Result<(ProviderProfile, String), String> {
+    let (profiles, targets) = remote_targets(root)?;
+    match targets.as_slice() {
+        [(index, path)] => Ok((profiles[*index].1.clone(), path.clone())),
+        [] => Err(
+            "No Git remote matches a configured host. Use :host to browse hosted projects.".into(),
+        ),
+        _ => Err(
+            "Multiple remotes or profiles match. Use :host to choose the hosted project.".into(),
+        ),
+    }
+}
+
+fn remote_targets(root: &Path) -> Result<RemoteTargets, String> {
     let remotes = crate::index::checked(status::git(root).args(["remote", "-v"]))
         .map_err(|_| "Could not read Git remotes")?;
     if remotes.is_empty() {
@@ -1396,17 +1484,7 @@ fn review_target(root: &Path) -> Result<(ProviderProfile, String), String> {
             }
         }
     }
-    match targets.as_slice() {
-        [(index, path)] => Ok((profiles[*index].1.clone(), path.clone())),
-        [] => Err(
-            "No Git remote matches a configured host. Use : then F2 to browse hosted projects."
-                .into(),
-        ),
-        _ => Err(
-            "Multiple remotes or profiles match. Use : then F2 to choose the hosted project."
-                .into(),
-        ),
-    }
+    Ok((profiles, targets))
 }
 
 fn issue_action(ctx: Context, key: char, issue: Option<&Issue>) -> Option<Prompt> {

@@ -22,6 +22,21 @@ pub(crate) struct Entry {
     pub original: Option<PathBuf>,
 }
 
+impl Entry {
+    pub(crate) fn conflicted(&self) -> bool {
+        matches!(
+            (self.index, self.worktree),
+            ('D', 'D')
+                | ('A', 'U')
+                | ('U', 'D')
+                | ('U', 'A')
+                | ('D', 'U')
+                | ('A', 'A')
+                | ('U', 'U')
+        )
+    }
+}
+
 pub(crate) fn display(text: &[u8]) -> String {
     let mut rendered = String::with_capacity(text.len());
     for c in String::from_utf8_lossy(text).chars() {
@@ -34,14 +49,22 @@ pub(crate) fn display(text: &[u8]) -> String {
     rendered
 }
 
-static PROVIDER_ENV: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(|| RwLock::new(BTreeSet::new()));
+static PROVIDER_ENV: LazyLock<RwLock<BTreeSet<String>>> =
+    LazyLock::new(|| RwLock::new(BTreeSet::new()));
 
 pub(crate) fn register_provider_env(config: &crate::config::Config) {
-    PROVIDER_ENV.write().unwrap().extend(config.providers.values().map(|profile| profile.token_env.clone()));
+    PROVIDER_ENV.write().unwrap().extend(
+        config
+            .providers
+            .values()
+            .map(|profile| profile.token_env.clone()),
+    );
 }
 
 pub(crate) fn strip_provider_env(command: &mut Command) {
-    for name in PROVIDER_ENV.read().unwrap().iter() { command.env_remove(name); }
+    for name in PROVIDER_ENV.read().unwrap().iter() {
+        command.env_remove(name);
+    }
 }
 
 pub(crate) fn git(dir: &Path) -> Command {
@@ -62,7 +85,9 @@ pub(crate) fn root(dir: &Path) -> io::Result<Option<PathBuf>> {
     let result = git(dir).args(["rev-parse", "--show-toplevel"]).output()?;
     if !result.status.success() {
         if result.stderr.starts_with(b"fatal: not a git repository")
-            || result.stderr.starts_with(b"fatal: this operation must be run in a work tree")
+            || result
+                .stderr
+                .starts_with(b"fatal: this operation must be run in a work tree")
         {
             return Ok(None);
         }
@@ -74,9 +99,18 @@ pub(crate) fn root(dir: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
-    let Some(root) = root(dir)? else { return Ok(None) };
+    let Some(root) = root(dir)? else {
+        return Ok(None);
+    };
     let result = git(&root)
-        .args(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=none"])
+        .args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
         .output()?;
     if !result.status.success() {
         return Err(io::Error::other(display(&result.stderr)));
@@ -98,9 +132,20 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
                 }
             }
             [kind @ (b'1' | b'2' | b'u'), b' ', index, worktree, b' ', ..] => {
-                let separators = match kind { b'1' => 8, b'2' => 9, _ => 10 };
-                let path = record.splitn(separators + 1, |&byte| byte == b' ').nth(separators).ok_or_else(invalid)?;
-                let original = if *kind == b'2' { Some(records.next().ok_or_else(invalid)?) } else { None };
+                let separators = match kind {
+                    b'1' => 8,
+                    b'2' => 9,
+                    _ => 10,
+                };
+                let path = record
+                    .splitn(separators + 1, |&byte| byte == b' ')
+                    .nth(separators)
+                    .ok_or_else(invalid)?;
+                let original = if *kind == b'2' {
+                    Some(records.next().ok_or_else(invalid)?)
+                } else {
+                    None
+                };
                 entries.push(entry(*index, *worktree, path, original)?);
             }
             [b'?', b' ', path @ ..] => entries.push(entry(b'.', b'?', path, None)?),
@@ -114,7 +159,11 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
         let oid = oid.ok_or_else(invalid)?;
         branch = format!("Detached HEAD at {}", display(&oid[..oid.len().min(12)]));
     }
-    Ok(Some(Status { root, branch, entries }))
+    Ok(Some(Status {
+        root,
+        branch,
+        entries,
+    }))
 }
 
 fn entry(index: u8, worktree: u8, path: &[u8], original: Option<&[u8]>) -> io::Result<Entry> {

@@ -390,3 +390,196 @@ fn amends_earlier_commit_from_staged_tree_and_replays_descendants() {
     assert_eq!(fs::read_to_string(root.join("later")).unwrap(), "later\n");
     assert!(status::read(root).unwrap().unwrap().entries.is_empty());
 }
+
+mod git_operation_recovery {
+    use super::{Fixture, git};
+    use crate::{
+        history, index,
+        operation::{Action, Operation},
+        status, worktree,
+    };
+    use std::{fs, path::Path};
+
+    fn init(root: &Path) {
+        fs::create_dir(root).unwrap();
+        git(root, &["init", "-q", "-b", "main"]);
+        configure(root);
+    }
+
+    fn configure(root: &Path) {
+        for (key, value) in [
+            ("user.name", "Sindri"),
+            ("user.email", "sindri@example.invalid"),
+            ("core.hooksPath", ".git"),
+            ("commit.gpgsign", "false"),
+            ("rerere.enabled", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+    }
+
+    fn commit(root: &Path, path: &str, contents: &str, message: &str) {
+        fs::write(root.join(path), contents).unwrap();
+        git(root, &["add", path]);
+        git(root, &["commit", "-qm", message]);
+    }
+
+    fn conflict(root: &Path, args: &[&str]) {
+        let output = status::git(root).args(args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "expected a conflict from {args:?}"
+        );
+        assert!(
+            status::read(root)
+                .unwrap()
+                .unwrap()
+                .entries
+                .iter()
+                .any(status::Entry::conflicted),
+            "{args:?} did not leave an unmerged path: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn merge_recovery_is_local_to_the_worktree_and_rejects_stale_abort() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("source");
+        let linked = fixture.0.join("linked");
+        init(&root);
+        commit(&root, "shared", "base\n", "base");
+        git(&root, &["switch", "-qc", "incoming"]);
+        commit(&root, "shared", "incoming\n", "incoming edit");
+        git(&root, &["switch", "-q", "main"]);
+        git(
+            &root,
+            &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
+        );
+        commit(&linked, "shared", "local\n", "local edit");
+        conflict(&linked, &["merge", "--no-edit", "incoming"]);
+
+        assert!(Operation::read(&root).unwrap().is_none());
+        let operation = Operation::read(&linked).unwrap().unwrap();
+        assert_eq!(operation.label(), "Merge");
+        assert!(
+            operation
+                .clone()
+                .run(&linked, Action::Continue)
+                .unwrap_err()
+                .to_string()
+                .contains("Mark all conflicted paths resolved")
+        );
+        fs::write(linked.join("shared"), "resolved\n").unwrap();
+        fs::write(linked.join("keep"), "unrelated\n").unwrap();
+        index::file(&linked, Path::new("shared"), None, true).unwrap();
+        operation.clone().run(&linked, Action::Continue).unwrap();
+        assert!(
+            operation
+                .run(&linked, Action::Abort)
+                .unwrap_err()
+                .to_string()
+                .contains("Git operation changed")
+        );
+        assert_eq!(
+            history::commits(&linked, None, 1).unwrap()[0].parents.len(),
+            2
+        );
+        let entries = status::read(&linked).unwrap().unwrap().entries;
+        let [unrelated] = entries.as_slice() else {
+            panic!("expected only the unrelated file")
+        };
+        assert_eq!(unrelated.path, Path::new("keep"));
+        assert_eq!(unrelated.worktree, '?');
+        assert_eq!(
+            fs::read_to_string(linked.join("shared")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
+    fn rebase_skip_keeps_later_commits() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("source");
+        init(&root);
+        commit(&root, "shared", "base\n", "base");
+        git(&root, &["switch", "-qc", "topic"]);
+        commit(&root, "shared", "local\n", "conflicting edit");
+        commit(&root, "later", "keep\n", "later edit");
+        git(&root, &["switch", "-q", "main"]);
+        commit(&root, "shared", "incoming\n", "incoming edit");
+        git(&root, &["switch", "-q", "topic"]);
+        conflict(&root, &["rebase", "--merge", "main"]);
+
+        let operation = Operation::read(&root).unwrap().unwrap();
+        assert_eq!(operation.label(), "Rebase");
+        operation.run(&root, Action::Skip).unwrap();
+        assert!(Operation::read(&root).unwrap().is_none());
+        let history = history::commits(&root, None, 2).unwrap();
+        assert_eq!(history[0].subject, "later edit");
+        assert_eq!(history[1].subject, "incoming edit");
+        assert_eq!(fs::read_to_string(root.join("later")).unwrap(), "keep\n");
+        assert_eq!(
+            fs::read_to_string(root.join("shared")).unwrap(),
+            "incoming\n"
+        );
+    }
+
+    #[test]
+    fn pull_defaults_do_not_autostash_or_rebase_and_explicit_rebase_is_recoverable() {
+        let fixture = Fixture::new();
+        let upstream = fixture.0.join("upstream");
+        let root = fixture.0.join("checkout");
+        init(&upstream);
+        commit(&upstream, "shared", "base\n", "base");
+        git(
+            &fixture.0,
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().unwrap(),
+                root.to_str().unwrap(),
+            ],
+        );
+        configure(&root);
+        git(&root, &["config", "pull.rebase", "true"]);
+        git(&root, &["config", "pull.ff", "only"]);
+        git(&root, &["config", "merge.autostash", "true"]);
+        git(&root, &["config", "rebase.autostash", "true"]);
+        commit(&upstream, "shared", "upstream one\n", "upstream one");
+
+        fs::write(root.join("shared"), "dirty\n").unwrap();
+        assert!(worktree::pull(&root, &[]).is_err());
+        assert_eq!(fs::read_to_string(root.join("shared")).unwrap(), "dirty\n");
+        git(&root, &["restore", "shared"]);
+        worktree::pull(&root, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("shared")).unwrap(),
+            "upstream one\n"
+        );
+
+        commit(&root, "shared", "local\n", "local edit");
+        commit(&upstream, "shared", "upstream two\n", "upstream two");
+        assert!(worktree::pull(&root, &["--rebase", "--no-rebase"]).is_err());
+        assert!(worktree::pull(&root, &[]).is_err());
+        assert!(Operation::read(&root).unwrap().is_none());
+        assert_eq!(
+            history::commits(&root, None, 1).unwrap()[0].subject,
+            "local edit"
+        );
+
+        let error = worktree::pull(&root, &["--rebase"]).unwrap_err();
+        assert!(error.to_string().contains("Rebase paused."));
+        let operation = Operation::read(&root).unwrap().unwrap();
+        assert_eq!(operation.label(), "Rebase");
+        assert!(
+            worktree::pull(&root, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("finish it from Status")
+        );
+        operation.run(&root, Action::Abort).unwrap();
+        assert_eq!(fs::read_to_string(root.join("shared")).unwrap(), "local\n");
+        assert!(status::read(&root).unwrap().unwrap().entries.is_empty());
+    }
+}

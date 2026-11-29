@@ -30,7 +30,7 @@ flowchart TD
 | Start outside a worktree | Open the picker. Offer configured GitHub and GitLab profiles and local results. A hosted profile lists accessible projects, with pagination and search. An empty or unauthorized profile shows the reason and allows switching profiles. |
 | Select a hosted project | Open the provider's default branch and select Commits. Show hosted commits, diffs, branches, review requests, issues and available settings without creating a checkout. Status and Stash explain that they require a checkout. |
 | Request a local-only action in hosted mode | Offer to open a matching checkout or clone to an explicit user-selected destination. Cancel leaves hosted mode unchanged; on success, open the local project but do not automatically perform the pending mutation. |
-| Press `:` | Open the project picker from any tab. The current project appears first, followed by any nested Git repositories of the active checkout, then other discovered checkouts. Local rows show full paths; the current hosted row shows its URL. Escape preserves the active project, selection and filter. |
+| Press `:` | Open a command prompt from any tab. Escape preserves the active project, selection, and filter. |
 | Press `F2` in the picker | Choose a host from the `gh` and `glab` login configuration or a Sindri provider profile. Host selection and hosted project search stay in the picker popup until a project is selected. `F3` loads the next page. In all picker lists, typing fuzzy-finds loaded results and `↑` / `↓` or `Ctrl-P` / `Ctrl-N` moves the selection. |
 | Scan for local repositories | Scan configured roots, defaulting to the launch directory if none are set. Root depth = 0; default maximum depth = 2, inclusive. Do not follow directory symlinks or descend into `.git` metadata. Skip unreadable entries and keep the picker usable. Depth limits local scanning, not provider project search. |
 | Match a local remote to a provider | Match host and project path against configured profiles. If multiple remotes or profiles match, show the candidates and let the user choose; never infer write targets from list order. |
@@ -46,6 +46,18 @@ flowchart TD
 | Diffs | Side-by-side by default, with old and new line numbers and synchronized vertical scrolling. Deletions are red and additions are green in both layouts. Status and Commits share a configurable side-by-side or unified layout. Review requests and Stash use side-by-side. On narrow terminals, horizontal scrolling preserves both sides. Binary, truncated and unavailable patches have a labeled state, not an empty text diff. |
 | Loading and errors | Lists and previews show loading, empty, error and unavailable states separately. Scans, Git reads, and provider requests must not block input. A late response must not replace the active selection's preview. Restore the terminal on exit and when handing it to the editor. |
 
+| Command | Behavior |
+| --- | --- |
+| `host` | Fuzzy-find a configured GitHub or GitLab host, then choose a project. |
+| `project` | Choose a project on the active hosted session or the checkout's uniquely matched host. If no host is available, browse local checkouts (current first, then nested repositories and other discovered checkouts). Escape from the checkout's hosted picker also opens local results. |
+| `fetch` | Fetch from Git's default remote without integrating changes. |
+| `pull [flags]` | Enter optional flags, then pull. Defaults to fast-forward only with no automatic stash. Use `--rebase` or `--no-rebase` to opt into another integration strategy. Also supports `--ff-only`, `--autostash`, `--no-autostash`, and `--prune`; conflicting strategy or stash flags are rejected. A paused operation must finish before another pull. |
+| `push [flags]` | Enter optional flags, then confirm the exact branch and remote. Pushes the current branch to its upstream, or to the same name on `origin` or the sole configured remote with `--set-upstream` or `--dry-run`. Also supports `--atomic`, `--signed`, `--signed=if-asked`, and `--no-signed`. No force pushes. |
+| `worktree` | Fuzzy-find a local or remote-tracking branch, then enter a path. Creates a detached worktree at the selected commit. On a blank path, use a directory named for the checkout and branch under the launch directory, or beside the checkout if launched from inside it. Explicit relative paths resolve against the launch directory. |
+| `settings` | Suspend the terminal interface and open Sindri's `config.toml` in the configured editor. |
+
+`fetch`, `pull`, `push`, and `worktree` require an active local checkout.
+
 ## Tab behavior
 
 ### Status
@@ -59,6 +71,7 @@ flowchart TD
 | Ignore | Add a literal, repository-relative pattern to the root `.gitignore` for the selected untracked path. Do not untrack an already tracked path or stage `.gitignore` implicitly. |
 | Branch and stash | Create or switch branches and create, pop or drop a selected stash from Status. Do not switch branches forcibly or hide Git conflicts. Pop conflicts preserve the stash entry. |
 | Fetch and commit | Fetch the selected remote without merging or rebasing. Commit opens a message popup and commits the index only; unstaged changes stay unstaged. |
+| Conflict recovery | Identify a paused merge, rebase, cherry-pick, or revert for this worktree. Edit a conflicted file and press `s` to confirm marking that path resolved. `F5` continues with Git's prepared message after all paths are resolved, `F6` aborts, and `F7` skips the current commit when supported. Confirm recovery actions and recheck the operation before running them. Conflicts left by a stash application have no operation to continue. |
 
 ### Commits
 
@@ -130,7 +143,7 @@ flowchart LR
 | Destructive and remote writes | Confirm discard, stash drop, branch deletion, and history rewrites with the exact target. A distinct confirmation is required before any provider write. Cancel does not write. Read back resulting state; if it is uncertain whether a write completed, refresh rather than retrying automatically. |
 | Provider capability | Treat the provider as the authority for access and supported operations. Handle not signed in, forbidden, unsupported, stale, and rate limited separately. A forbidden write must not be rendered as success. A provider error must not disable unrelated local tabs. |
 
-Runtime configuration lives at `$XDG_CONFIG_HOME/sindri/config.toml`, or `~/.config/sindri/config.toml` when the first location is unset. `token_env` is optional; set it to the **name** of an environment variable, never its value. If omitted, unset, or empty, Sindri uses the configured host's `gh` or `glab` login. An explicit invalid credential does not trigger fallback. Open `:` → `F2` to choose a hosted profile.
+Runtime configuration lives at `$XDG_CONFIG_HOME/sindri/config.toml`, or `~/.config/sindri/config.toml` when the first location is unset. `token_env` is optional; set it to the **name** of an environment variable, never its value. If omitted, unset, or empty, Sindri uses the configured host's `gh` or `glab` login. An explicit invalid credential does not trigger fallback. Use `:host` to choose a hosted profile or `:settings` to edit this file.
 
 Press **F4** in any view to open Sindri's theme settings. **Tokyo Night** is the default. Choose **Follow Omarchy** to track changes to `~/.config/omarchy/current/theme/colors.toml` while Sindri is open, or **Terminal default** to use the terminal's colors. Follow Omarchy also uses terminal colors when no palette is readable. Press **Enter** to apply and save the choice in the `theme` file alongside `config.toml`, or **Esc** to close without saving.
 
@@ -195,7 +208,7 @@ Ask before creating, changing, or running automated tests. Choose coverage targe
 
 ## Delivery checkpoints
 
-1. **Local foundation and Status** → open normal, linked and unborn worktrees; switch between repositories with `:`; verify depth limits, keyboard controls, mixed staging, hunk staging, editor handoff and confirmed mutations.
+1. **Local foundation and Status** → open normal, linked and unborn worktrees; switch between repositories with `:project`; verify depth limits, keyboard controls, mixed staging, hunk staging, editor handoff and confirmed mutations.
 2. **Local history** → complete Commits, Branches and Stash, including graph navigation and rewrite recovery. Verify against a disposable repository, not this project's history.
 3. **Hosted discovery and browsing** → choose either provider and open a hosted project without cloning; show actual remote commits, branches, diffs, reviews and issues. A local action must explain the checkout requirement.
 4. **Hosted collaboration** → submit review comments, approve, merge, manage assignees, create a review worktree, and create, comment on and close issues with explicit targets and confirmations.

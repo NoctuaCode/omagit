@@ -1,4 +1,5 @@
 mod browse;
+mod command;
 mod hosted;
 mod theme;
 
@@ -26,6 +27,7 @@ use ratatui::{
 use crate::{
     config::{Config, DiffLayout},
     diff::{self, Layer, Patch, Target},
+    operation::{Action as Recovery, Operation},
     status::{self, Status},
 };
 
@@ -68,6 +70,11 @@ enum Prompt {
     FinishEdit,
 }
 
+enum Editor {
+    File(PathBuf, PathBuf),
+    Settings,
+}
+
 struct EditSession {
     root: PathBuf,
     branch: String,
@@ -84,12 +91,16 @@ struct App {
     filters: HashMap<(PathBuf, Tab), String>,
     mutation: Option<(PathBuf, Receiver<io::Result<()>>)>,
     prompt: Option<Prompt>,
+    command: Option<command::CommandPopup>,
+    command_completion: Option<&'static str>,
     edit: Option<EditSession>,
     finishing_edit: bool,
     input: String,
-    editor: Option<(PathBuf, PathBuf)>,
+    editor: Option<Editor>,
     status: Option<Status>,
     pending: Option<Receiver<io::Result<Option<Status>>>>,
+    operation: Option<Operation>,
+    pending_operation: Option<Receiver<io::Result<Option<Operation>>>>,
     mode: Mode,
     problem: String,
     path: String,
@@ -128,25 +139,37 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let mut appearance = theme::Settings::load(crate::config::directory());
     let mut redraw = true;
     loop {
-        if let Some((root, path)) = app.editor.take() {
+        if let Some(editor) = app.editor.take() {
             use ratatui::crossterm::{
                 execute,
                 terminal::{EnterAlternateScreen, enable_raw_mode},
             };
             ratatui::try_restore()?;
-            let result = crate::worktree::editor(&root, &path);
+            let result = match editor {
+                Editor::File(root, path) => {
+                    let result = crate::worktree::editor(&root, &path);
+                    app.open(root);
+                    result
+                }
+                Editor::Settings => crate::worktree::settings_editor(&app.launch),
+            };
             enable_raw_mode()?;
             execute!(io::stdout(), EnterAlternateScreen)?;
             terminal.clear()?;
-            app.open(root);
             if let Err(error) = result {
-                app.problem = status::display(error.to_string().as_bytes());
+                app.command = Some(command::CommandPopup::notice(status::display(
+                    error.to_string().as_bytes(),
+                )));
             }
             redraw = true;
         }
         let changed = app.receive_mutation()
             | app.receive()
             | app.receive_scan()
+            | app
+                .command
+                .as_mut()
+                .is_some_and(command::CommandPopup::update)
             | app.update_diff()
             | (!matches!(app.tab, Tab::Status | Tab::Reviews)
                 && app
@@ -173,6 +196,10 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
             .is_some_and(|hosted| hosted.project_label().is_some())
         {
             app.retained_hosted = None;
+            if app.mode == Mode::Picker {
+                app.mode = app.picker_return;
+                app.scan = None;
+            }
         }
         redraw |= appearance.update();
         if changed || hosted_changed || reviews_changed || redraw {
@@ -200,10 +227,11 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
             } else if appearance.key(key.code) {
                 false
             } else {
-                let picking = app
-                    .hosted
-                    .as_ref()
-                    .map_or(app.mode == Mode::Picker, hosted::Hosted::picking);
+                let picking = app.command.is_some()
+                    || app
+                        .hosted
+                        .as_ref()
+                        .map_or(app.mode == Mode::Picker, hosted::Hosted::picking);
                 let code = if picking && key.modifiers.contains(KeyModifiers::CONTROL) {
                     match key.code {
                         KeyCode::Char('n') => KeyCode::Down,
@@ -227,6 +255,8 @@ impl App {
         Self {
             status: None,
             pending: None,
+            operation: None,
+            pending_operation: None,
             mode: Mode::Status,
             problem: String::new(),
             path: String::new(),
@@ -242,6 +272,8 @@ impl App {
             reviews: None,
             filters: HashMap::new(),
             prompt: None,
+            command: None,
+            command_completion: None,
             edit: None,
             finishing_edit: false,
             input: String::new(),
@@ -440,7 +472,13 @@ impl App {
         let (path, _) = self.mutation.take().unwrap();
         self.mode = Mode::Status;
         self.open(path);
-        if let Err(error) = result {
+        if let Some(done) = self.command_completion.take() {
+            let message = match result {
+                Ok(()) => done.into(),
+                Err(error) => status::display(error.to_string().as_bytes()),
+            };
+            self.command = Some(command::CommandPopup::notice(message));
+        } else if let Err(error) = result {
             self.problem = status::display(error.to_string().as_bytes());
         }
         true
@@ -450,6 +488,33 @@ impl App {
         let Some((status, entry)) = self.entry() else {
             return;
         };
+        if entry.conflicted() {
+            if !stage {
+                self.problem = "Unmerged path: edit, then use s to mark it resolved".into();
+                return;
+            }
+            let path = entry.path.clone();
+            let label = entry.label.clone();
+            self.prompt(Prompt::Browse(browse::Action {
+                title: format!(
+                    "Mark resolved and stage the current contents or deletion:\n{label}"
+                ),
+                input: false,
+                run: Box::new(move |root, _| {
+                    if !status::read(root)?.is_some_and(|status| {
+                        status.root == root
+                            && status
+                                .entries
+                                .iter()
+                                .any(|entry| entry.path == path && entry.conflicted())
+                    }) {
+                        return Err(io::Error::other("Conflict changed; refresh Status"));
+                    }
+                    crate::index::file(root, &path, None, true)
+                }),
+            }));
+            return;
+        }
         if !stage && entry.index == '.' {
             return;
         }
@@ -476,6 +541,10 @@ impl App {
     }
 
     fn apply_hunk(&mut self) {
+        if self.entry().is_some_and(|(_, entry)| entry.conflicted()) {
+            self.problem = "Edit the conflicted file and use s to mark it resolved".into();
+            return;
+        }
         if let (Some(target), Some(Ok(patch))) = (&self.wanted, &self.patch)
             && let Some((selected, _)) = browse::selected_hunk(patch, self.layout, self.scroll.0)
         {
@@ -488,6 +557,9 @@ impl App {
     }
 
     fn switch_layer(&mut self) {
+        if self.entry().is_some_and(|(_, entry)| entry.conflicted()) {
+            return;
+        }
         self.layer = match self.layer {
             Layer::Staged => Layer::Unstaged,
             Layer::Unstaged => Layer::Staged,
@@ -507,10 +579,17 @@ impl App {
     fn open(&mut self, path: PathBuf) {
         self.problem.clear();
         let (send, receive) = std::sync::mpsc::channel();
+        let (send_operation, receive_operation) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let _ = send.send(status::read(&path));
+            let status = status::read(&path);
+            if let Ok(Some(status)) = &status {
+                let _ = send_operation.send(Operation::read(&status.root));
+            }
+            let _ = send.send(status);
         });
         self.pending = Some(receive);
+        self.operation = None;
+        self.pending_operation = Some(receive_operation);
     }
 
     fn receive(&mut self) -> bool {
@@ -523,6 +602,18 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(io::Error::other("Git status worker stopped")),
         };
         self.pending = None;
+        if let Some(pending) = self.pending_operation.take() {
+            match pending.try_recv() {
+                Ok(Ok(operation)) => self.operation = operation,
+                Ok(Err(error)) => {
+                    self.problem = format!(
+                        "Cannot read Git operation: {}",
+                        status::display(error.to_string().as_bytes())
+                    );
+                }
+                Err(_) => {}
+            }
+        }
         match result {
             Ok(Some(status)) => {
                 self.generation += 1;
@@ -624,7 +715,10 @@ impl App {
         let root = status.root.clone();
         let path = entry.path.clone();
         match key {
-            'e' => self.editor = Some((root, path)),
+            'e' => self.editor = Some(Editor::File(root, path)),
+            'd' if entry.conflicted() => {
+                self.problem = "Unmerged path: edit it and use s to mark it resolved".into();
+            }
             'd' if entry.worktree != '.' => self.prompt(Prompt::Discard {
                 path,
                 label: entry.label.clone(),
@@ -635,6 +729,41 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn recover(&mut self, action: Recovery) {
+        let Some(operation) = self.operation.clone() else {
+            self.problem = "No resumable Git operation in this worktree".into();
+            return;
+        };
+        if !operation.allows(action) {
+            self.problem = format!(
+                "{} does not support this recovery action",
+                operation.label()
+            );
+            return;
+        }
+        let detail = match action {
+            Recovery::Continue => "Continue with the staged resolution and Git's prepared message.",
+            Recovery::Abort => {
+                "Abort and let Git restore the pre-operation state.\nThis can discard conflict resolutions and other tracked edits."
+            }
+            Recovery::Skip => {
+                "Skip the current commit and continue.\nThis discards its changes and any current conflict resolution."
+            }
+        };
+        let status = self.status.as_ref().unwrap();
+        self.prompt(Prompt::Browse(browse::Action {
+            title: format!(
+                "{} at {} · {}\n{}\n\n{detail}",
+                operation.label(),
+                operation.at(),
+                status.branch,
+                status::display(status.root.as_os_str().as_bytes())
+            ),
+            input: false,
+            run: Box::new(move |root, _| operation.run(root, action)),
+        }));
     }
 
     fn accept_prompt(&mut self) {
@@ -724,7 +853,6 @@ impl App {
         match key {
             KeyCode::Char('q') => return true,
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char(':') if self.pending.is_none() => self.picker(),
             KeyCode::Char('/') => {
                 self.previous_filter.clone_from(&self.browse.filter);
                 self.mode = Mode::Search;
@@ -794,11 +922,18 @@ impl App {
         match exit {
             hosted::Exit::Stay => {}
             hosted::Exit::Quit => return true,
+            hosted::Exit::Command => self.open_command(),
+            hosted::Exit::ProjectUnavailable(problem) => {
+                self.hosted = None;
+                self.problem = status::display(problem.as_bytes());
+            }
             hosted::Exit::Picker => {
                 if let Some(hosted) = self.hosted.take() {
                     if hosted.project_label().is_some() {
                         self.retained_hosted = Some(hosted);
                         self.picker();
+                    } else if self.mode != Mode::Picker {
+                        self.hosted = self.retained_hosted.take();
                     }
                 } else {
                     self.picker();
@@ -808,6 +943,7 @@ impl App {
                 self.hosted = None;
                 self.retained_hosted = None;
                 self.open(path);
+                self.command = None;
             }
         }
         false
@@ -817,9 +953,37 @@ impl App {
         if self.mutation.is_some() {
             return false;
         }
+        if self.command.is_some() {
+            self.command_key(key);
+            return false;
+        }
         if let Some(hosted) = &mut self.hosted {
             let exit = hosted.key(key);
             return self.hosted_exit(exit);
+        }
+        if key == KeyCode::Char(':')
+            && self.pending.is_none()
+            && (self.mode == Mode::Preview
+                || self.mode == Mode::Status
+                    && (self.tab != Tab::Reviews || self.reviews.is_none())
+                || self.mode == Mode::Picker && !self.manual && self.path.is_empty())
+        {
+            self.open_command();
+            return false;
+        }
+        if self.tab == Tab::Status
+            && matches!(self.mode, Mode::Status | Mode::Preview)
+            && (self.operation.is_some() || self.edit.is_none())
+            && let KeyCode::F(key @ (5..=7)) = key
+        {
+            if self.pending.is_none() {
+                self.recover(match key {
+                    5 => Recovery::Continue,
+                    6 => Recovery::Abort,
+                    _ => Recovery::Skip,
+                });
+            }
+            return false;
         }
         if matches!(self.mode, Mode::Status | Mode::Preview) && self.edit.is_some() {
             match key {
@@ -859,10 +1023,6 @@ impl App {
             Mode::Status => match key {
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('?') => self.mode = Mode::Help,
-                KeyCode::Char(':') if self.pending.is_none() => {
-                    self.problem.clear();
-                    self.picker();
-                }
                 KeyCode::Char('/') => {
                     self.previous_filter.clone_from(&self.filter);
                     self.mode = Mode::Search;
@@ -873,6 +1033,14 @@ impl App {
                 KeyCode::Char('s') => self.stage_file(true),
                 KeyCode::Char('u') => self.stage_file(false),
                 KeyCode::Char(key @ ('e' | 'd' | 'i')) => self.selected_action(key),
+                KeyCode::Char('c') if self.operation.is_some() => {
+                    self.problem = if self.operation.as_ref().unwrap().allows(Recovery::Continue) {
+                        "Use F5 Continue to finish the active Git operation"
+                    } else {
+                        "Finish the active operation in Git before committing here"
+                    }
+                    .into();
+                }
                 KeyCode::Char('c') => self.prompt(Prompt::Input {
                     label: "Commit staged changes · message",
                     action: crate::worktree::Change::Commit,
@@ -915,7 +1083,15 @@ impl App {
             Mode::Preview => match key {
                 KeyCode::Esc => self.mode = Mode::Status,
                 KeyCode::Tab => self.switch_layer(),
-                KeyCode::Char(':') if self.pending.is_none() => self.picker(),
+                KeyCode::Char('e' | 's')
+                    if self.entry().is_some_and(|(_, entry)| entry.conflicted()) =>
+                {
+                    if key == KeyCode::Char('e') {
+                        self.selected_action('e');
+                    } else {
+                        self.stage_file(true);
+                    }
+                }
                 KeyCode::Char('s') if self.layer == Layer::Unstaged => self.apply_hunk(),
                 KeyCode::Char('u') if self.layer == Layer::Staged => self.apply_hunk(),
                 KeyCode::Char(']') => self.jump_hunk(true),
@@ -1079,21 +1255,26 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        if let Some(hosted) = &mut self.hosted
-            && !hosted.picking()
-        {
-            hosted.draw(frame, None);
-            return;
-        }
-        if let Some(hosted) = &mut self.retained_hosted {
+        if let Some(hosted) = self.hosted.as_mut().filter(|hosted| !hosted.picking()) {
             hosted.draw(frame, None);
         } else {
-            self.draw_local(frame);
+            if let Some(hosted) = &mut self.retained_hosted {
+                hosted.draw(frame, None);
+            } else {
+                self.draw_local(frame);
+            }
+            if let Some(hosted) = &mut self.hosted {
+                hosted.draw_picker(frame);
+            } else if self.mode == Mode::Picker {
+                self.draw_picker(frame);
+            }
         }
-        if let Some(hosted) = &mut self.hosted {
-            hosted.draw_picker(frame);
-        } else if self.mode == Mode::Picker {
-            self.draw_picker(frame);
+        if let Some(command) = &mut self.command {
+            command.draw(
+                frame,
+                &self.launch,
+                self.status.as_ref().map(|s| s.root.as_path()),
+            );
         }
     }
 
@@ -1115,8 +1296,14 @@ impl App {
         );
         if let Some(status) = &self.status {
             title.push_span(format!(
-                "  ·  {}  ·  {}",
+                "  ·  {}{}  ·  {}",
                 status.branch,
+                self.operation
+                    .as_ref()
+                    .map_or_else(String::new, |operation| format!(
+                        " · {} in progress",
+                        operation.label()
+                    )),
                 status::display(status.root.as_os_str().as_bytes())
             ));
         }
@@ -1137,7 +1324,14 @@ impl App {
                 .map_or(&[][..], |status| &status.entries);
             let rows = self.matches.iter().map(|&i| {
                 let entry = &entries[i];
-                format!("{} {}  {}", entry.index, entry.worktree, entry.label)
+                if entry.conflicted() {
+                    format!(
+                        "{} {}  {} · unmerged",
+                        entry.index, entry.worktree, entry.label
+                    )
+                } else {
+                    format!("{} {}  {}", entry.index, entry.worktree, entry.label)
+                }
             });
             frame.render_stateful_widget(
                 List::new(rows)
@@ -1154,7 +1348,11 @@ impl App {
                 } else {
                     ""
                 },
-                self.layer.title()
+                if self.entry().is_some_and(|(_, entry)| entry.conflicted()) {
+                    "Unmerged · worktree"
+                } else {
+                    self.layer.title()
+                }
             ));
             if self.entry().is_none() {
                 let details = if self.pending.is_some() {
@@ -1214,6 +1412,19 @@ impl App {
             " Running Git operation…".into()
         } else if self.pending.is_some() {
             " Reading Git status…".into()
+        } else if let Some(operation) = self.operation.as_ref().filter(|_| self.tab == Tab::Status)
+        {
+            if !operation.allows(Recovery::Continue) {
+                " Unsupported Git operation · resolve files in Status; finish in Git".into()
+            } else if operation.allows(Recovery::Skip) {
+                " e Edit · s Mark resolved · F5 Continue · F6 Abort · F7 Skip".into()
+            } else {
+                " e Edit · s Mark resolved · F5 Continue · F6 Abort".into()
+            }
+        } else if self.tab == Tab::Status
+            && self.entry().is_some_and(|(_, entry)| entry.conflicted())
+        {
+            " Unmerged path · e Edit · s Mark resolved · no operation to continue".into()
         } else if let Some(edit) = &self.edit {
             format!(
                 " Editing {} · stage changes in Status · F5 Continue · F6 Abort",
@@ -1224,18 +1435,19 @@ impl App {
                 Layer::Unstaged => "s Stage hunk",
                 Layer::Staged => "u Unstage hunk",
             };
-            format!(" j/k Scroll   [/] Hunk   {action}   Tab Layer   Esc Files")
+            format!(" j/k Scroll   [/] Hunk   {action}   Tab Layer   Esc Files   : Commands")
         } else if self.tab == Tab::Commits && self.browse.focus {
-            " j/k Scroll   [/] Hunk   {/} File   A Apply hunk   Esc Commits   ? Help".into()
+            " j/k Scroll   [/] Hunk   {/} File   A Apply hunk   Esc Commits   : Commands".into()
         } else if self.tab != Tab::Status {
-            " h/l Tabs   Enter Preview   [/] File   / Filter loaded   F4 Settings   ? Help".into()
+            " h/l Tabs   Enter Preview   [/] File   / Filter   : Commands   F4 Settings   ? Help"
+                .into()
         } else {
-            " j/k Move   s Stage   u Unstage   Enter Preview   F4 Settings   / Filter   : Project   ? Help".into()
+            " j/k Move   s Stage   u Unstage   Enter Preview   / Filter   : Commands   F4 Settings   ? Help".into()
         };
         frame.render_widget(Paragraph::new(hint), footer);
         match self.mode {
-            Mode::Help if self.tab == Tab::Status => popup(frame, " Keybindings ", "h/l Tabs; j/k Files; Enter Preview\ns/u Stage/unstage file (list) or highlighted hunk (preview)\n[/] Select hunk; Tab Diff layer; e Editor; d Discard; i Ignore\nc Commit; b/B Create/switch branch; f Fetch\nz Stash; Z Browse stashes to pop/drop\n/ Filter; : Project; r Refresh; q Quit; Esc Back\nF4 Settings".into()),
-            Mode::Help => popup(frame, " Keybindings ", "h/l Tabs (scroll in preview); j/k Move; Enter Preview\n[/] Changed file (hunk in focused Commits preview); {/} Commit file\nm Select merge parent; Space Mark; p Cherry-pick or pop stash\nd Delete branch or drop stash; R Reword; S Squash; E Pause to amend (F5/F6)\na Apply file/stash; A Apply highlighted commit hunk\no Checkout; b Branch; t Tag; n Open branch review\n/ Filter; : Project; r Refresh; F4 Settings".into()),
+            Mode::Help if self.tab == Tab::Status => popup(frame, " Keybindings ", "h/l Tabs; j/k Files; Enter Preview\ns/u Stage/unstage file (list) or highlighted hunk (preview)\n[/] Select hunk; Tab Diff layer; e Editor; d Discard; i Ignore\nUnmerged paths: e Edit; s Mark resolved\nPaused Git: F5 Continue; F6 Abort; F7 Skip (except merge)\nc Commit; b/B Create/switch branch; f Fetch\nz Stash; Z Browse stashes to pop/drop\n/ Filter; : Commands; r Refresh; q Quit; Esc Back\nF4 Settings".into()),
+            Mode::Help => popup(frame, " Keybindings ", "h/l Tabs (scroll in preview); j/k Move; Enter Preview\n[/] Changed file (hunk in focused Commits preview); {/} Commit file\nm Select merge parent; Space Mark; p Cherry-pick or pop stash\nd Delete branch or drop stash; R Reword; S Squash; E Pause to amend (F5/F6)\na Apply file/stash; A Apply highlighted commit hunk\no Checkout; b Branch; t Tag; n Open branch review\n/ Filter; : Commands; r Refresh; F4 Settings".into()),
             Mode::Prompt => match &self.prompt {
                 Some(Prompt::Input { label, .. }) => popup(frame, " Git action ", format!("{label}\n\n> {}\n\nEnter Apply · Esc Cancel", self.input)),
                 Some(Prompt::Discard { label, untracked, .. }) => popup(frame, " Confirm discard ", format!("{}:\n{label}\n\nEnter Discard · Esc Cancel",
@@ -1267,8 +1479,14 @@ impl App {
                 return;
             }
         };
-        browse::draw_patch(frame, area, patch, self.layout, self.scroll);
-        if self.mode == Mode::Preview {
+        let conflicted = self.entry().is_some_and(|(_, entry)| entry.conflicted());
+        let layout = if conflicted {
+            DiffLayout::Unified
+        } else {
+            self.layout
+        };
+        browse::draw_patch(frame, area, patch, layout, self.scroll);
+        if self.mode == Mode::Preview && !conflicted {
             browse::highlight_hunk(frame, area, patch, self.layout, self.scroll.0);
         }
     }
