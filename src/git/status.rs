@@ -14,6 +14,11 @@ pub(crate) struct Status {
     pub entries: Vec<Entry>,
 }
 
+pub(crate) struct Upstream {
+    pub name: String,
+    pub counts: Option<(usize, usize)>,
+}
+
 pub(crate) struct Entry {
     pub index: char,
     pub worktree: char,
@@ -99,8 +104,16 @@ pub(crate) fn root(dir: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
+    read_status(dir, false).map(|(status, _)| status)
+}
+
+pub(crate) fn read_with_upstream(dir: &Path) -> io::Result<(Option<Status>, Option<Upstream>)> {
+    read_status(dir, true)
+}
+
+fn read_status(dir: &Path, count_upstream: bool) -> io::Result<(Option<Status>, Option<Upstream>)> {
     let Some(root) = root(dir)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let result = git(&root)
         .args([
@@ -108,6 +121,7 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
             "--porcelain=v2",
             "-z",
             "--branch",
+            if count_upstream { "--ahead-behind" } else { "--no-ahead-behind" },
             "--untracked-files=all",
             "--ignore-submodules=none",
         ])
@@ -118,6 +132,8 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
     let mut branch = None;
     let mut unborn = false;
     let mut oid = None;
+    let mut upstream = None;
+    let mut counts = None;
     let mut entries = Vec::new();
     let stream = result.stdout.strip_suffix(b"\0").ok_or_else(invalid)?;
     let mut records = stream.split(|&byte| byte == 0);
@@ -129,6 +145,23 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
                 } else if let Some(value) = header.strip_prefix(b"branch.oid ") {
                     unborn = value == b"(initial)";
                     oid = Some(value);
+                } else if let Some(value) = header.strip_prefix(b"branch.upstream ")
+                    && count_upstream
+                {
+                    upstream = Some(display(value));
+                } else if let Some(value) = header.strip_prefix(b"branch.ab ")
+                    && count_upstream
+                    && value != b"+? -?"
+                {
+                    let text = std::str::from_utf8(value).map_err(|_| invalid())?;
+                    let (ahead, behind) = text
+                        .strip_prefix('+')
+                        .and_then(|rest| rest.split_once(" -"))
+                        .ok_or_else(invalid)?;
+                    counts = Some((
+                        ahead.parse().map_err(|_| invalid())?,
+                        behind.parse().map_err(|_| invalid())?,
+                    ));
                 }
             }
             [kind @ (b'1' | b'2' | b'u'), b' ', index, worktree, b' ', ..] => {
@@ -159,11 +192,10 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Status>> {
         let oid = oid.ok_or_else(invalid)?;
         branch = format!("Detached HEAD at {}", display(&oid[..oid.len().min(12)]));
     }
-    Ok(Some(Status {
-        root,
-        branch,
-        entries,
-    }))
+    Ok((
+        Some(Status { root, branch, entries }),
+        upstream.map(|name| Upstream { name, counts }),
+    ))
 }
 
 fn entry(index: u8, worktree: u8, path: &[u8], original: Option<&[u8]>) -> io::Result<Entry> {

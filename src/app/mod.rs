@@ -1,6 +1,10 @@
+mod bindings;
 mod browse;
 mod command;
+mod history_actions;
 mod hosted;
+mod repo_actions;
+mod status_actions;
 mod theme;
 
 use browse::{Browse, Tab};
@@ -85,12 +89,17 @@ struct EditSession {
 struct App {
     tab: Tab,
     browse: Browse,
+    menu: bindings::Menu,
+    status_marks: Vec<PathBuf>,
     hosted: Option<hosted::Hosted>,
     retained_hosted: Option<hosted::Hosted>,
     reviews: Option<hosted::Hosted>,
     filters: HashMap<(PathBuf, Tab), String>,
     mutation: Option<(PathBuf, Receiver<io::Result<()>>)>,
+    project_open: bool,
     prompt: Option<Prompt>,
+    prompt_return: Mode,
+    confirmation: Confirmation,
     command: Option<command::CommandPopup>,
     command_completion: Option<&'static str>,
     edit: Option<EditSession>,
@@ -98,7 +107,8 @@ struct App {
     input: String,
     editor: Option<Editor>,
     status: Option<Status>,
-    pending: Option<Receiver<io::Result<Option<Status>>>>,
+    upstream: Option<status::Upstream>,
+    pending: Option<Receiver<io::Result<(Option<Status>, Option<status::Upstream>)>>>,
     operation: Option<Operation>,
     pending_operation: Option<Receiver<io::Result<Option<Operation>>>>,
     mode: Mode,
@@ -166,10 +176,7 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         let changed = app.receive_mutation()
             | app.receive()
             | app.receive_scan()
-            | app
-                .command
-                .as_mut()
-                .is_some_and(command::CommandPopup::update)
+            | app.update_command()
             | app.update_diff()
             | (!matches!(app.tab, Tab::Status | Tab::Reviews)
                 && app
@@ -214,6 +221,7 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         }
         if let Event::Key(key) = event::read()?
             && key.kind != KeyEventKind::Release
+            && !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
         {
             let interrupt =
                 key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -224,24 +232,49 @@ pub(crate) fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
                         .reviews
                         .as_ref()
                         .is_none_or(|reviews| !reviews.writing())
-            } else if appearance.key(key.code) {
+            } else if app.can_insert_prompt_line()
+                && ((key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL)
+                    || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT))
+            {
+                app.input.push('\n');
                 false
             } else {
-                let picking = app.command.is_some()
-                    || app
-                        .hosted
-                        .as_ref()
-                        .map_or(app.mode == Mode::Picker, hosted::Hosted::picking);
-                let code = if picking && key.modifiers.contains(KeyModifiers::CONTROL) {
+                let view = app.hosted.as_ref().or_else(|| {
+                    (app.tab == Tab::Reviews)
+                        .then_some(app.reviews.as_ref())
+                        .flatten()
+                });
+                let text_list = app.command.is_some()
+                    || view.is_some_and(|view| view.picking() || view.filtering())
+                    || (app.hosted.is_none() && matches!(app.mode, Mode::Picker | Mode::Search));
+                let code = if key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) {
                     match key.code {
-                        KeyCode::Char('n') => KeyCode::Down,
-                        KeyCode::Char('p') => KeyCode::Up,
+                        KeyCode::Char('n')
+                            if text_list && key.modifiers == KeyModifiers::CONTROL =>
+                        {
+                            KeyCode::Down
+                        }
+                        KeyCode::Char('p')
+                            if text_list && key.modifiers == KeyModifiers::CONTROL =>
+                        {
+                            KeyCode::Up
+                        }
                         _ => continue,
                     }
                 } else {
                     key.code
                 };
-                app.key(code)
+                if !app.menu.is_open() && appearance.key(code) {
+                    false
+                } else {
+                    app.key(code)
+                }
             } {
                 return Ok(());
             }
@@ -254,6 +287,7 @@ impl App {
     fn new(launch: PathBuf, layout: DiffLayout) -> Self {
         Self {
             status: None,
+            upstream: None,
             pending: None,
             operation: None,
             pending_operation: None,
@@ -265,13 +299,18 @@ impl App {
             matches: Vec::new(),
             list: ListState::default(),
             mutation: None,
+            project_open: false,
             tab: Tab::Status,
             browse: Browse::default(),
+            menu: bindings::Menu::default(),
+            status_marks: Vec::new(),
             hosted: None,
             retained_hosted: None,
             reviews: None,
             filters: HashMap::new(),
             prompt: None,
+            prompt_return: Mode::Status,
+            confirmation: Confirmation::default(),
             command: None,
             command_completion: None,
             edit: None,
@@ -470,6 +509,20 @@ impl App {
             self.edit = None;
         }
         let (path, _) = self.mutation.take().unwrap();
+        if std::mem::take(&mut self.project_open) {
+            if let Err(error) = result {
+                self.command = Some(command::CommandPopup::notice(status::display(
+                    error.to_string().as_bytes(),
+                )));
+            } else {
+                self.hosted = None;
+                self.retained_hosted = None;
+                self.mode = Mode::Status;
+                self.scan = None;
+                self.open(path);
+            }
+            return true;
+        }
         self.mode = Mode::Status;
         self.open(path);
         if let Some(done) = self.command_completion.take() {
@@ -581,8 +634,8 @@ impl App {
         let (send, receive) = std::sync::mpsc::channel();
         let (send_operation, receive_operation) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let status = status::read(&path);
-            if let Ok(Some(status)) = &status {
+            let status = status::read_with_upstream(&path);
+            if let Ok((Some(status), _)) = &status {
                 let _ = send_operation.send(Operation::read(&status.root));
             }
             let _ = send.send(status);
@@ -615,7 +668,8 @@ impl App {
             }
         }
         match result {
-            Ok(Some(status)) => {
+            Ok((Some(status), upstream)) => {
+                self.upstream = upstream;
                 self.generation += 1;
                 let same_root = self
                     .status
@@ -633,6 +687,7 @@ impl App {
                         self.filters
                             .insert((old.root.clone(), self.tab), filter.to_owned());
                     }
+                    self.status_marks.clear();
                     self.reviews = None;
                     self.tab = Tab::Status;
                     self.filter = self
@@ -654,11 +709,10 @@ impl App {
                 self.refilter(selected_path);
                 if !matches!(self.tab, Tab::Status | Tab::Reviews) {
                     let root = &self.status.as_ref().unwrap().root;
-                    self.browse
-                        .reset(root, self.tab, self.browse.filter.clone());
+                    self.browse.reload(root, self.tab);
                 }
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 self.problem = "Not inside a Git worktree. Enter a repository directory.".into()
             }
             Err(error) => self.problem = status::display(error.to_string().as_bytes()),
@@ -697,9 +751,60 @@ impl App {
         self.prefer_changed_layer();
     }
 
+    fn sync_hint(&self) -> String {
+        let Some(status) = &self.status else {
+            return String::new();
+        };
+        self.upstream.as_ref().map_or_else(
+            || format!("{} · No upstream", status.branch),
+            |upstream| match upstream.counts {
+                Some((ahead, behind)) => format!(
+                    "{} → {} · {ahead} ahead, {behind} behind",
+                    status.branch, upstream.name
+                ),
+                None => format!(
+                    "{} → {} · Upstream counts unavailable",
+                    status.branch, upstream.name
+                ),
+            },
+        )
+    }
+
+    fn can_insert_prompt_line(&self) -> bool {
+        self.mode == Mode::Prompt
+            && self.command.is_none()
+            && self.hosted.is_none()
+            && matches!(
+                self.prompt,
+                Some(Prompt::Input { .. } | Prompt::Browse(browse::Action { input: true, .. }))
+            )
+    }
+
+    fn confirm_binding(&mut self, title: String, input: bool, run: browse::Run) {
+        self.prompt(Prompt::Browse(browse::Action { title, input, run }));
+    }
+
+    fn commit_staged(&mut self) {
+        if let Some(operation) = &self.operation {
+            self.problem = if operation.allows(Recovery::Continue) {
+                "Use F5 or , x c to finish the active Git operation"
+            } else {
+                "Finish the active operation in Git before committing here"
+            }
+            .into();
+            return;
+        }
+        self.prompt(Prompt::Input {
+            label: "Commit staged changes · message",
+            action: crate::worktree::Change::Commit,
+        });
+    }
+
     fn prompt(&mut self, prompt: Prompt) {
         if self.pending.is_none() && self.status.is_some() {
             self.input.clear();
+            self.prompt_return = self.mode;
+            self.confirmation = Confirmation::default();
             self.prompt = Some(prompt);
             self.mode = Mode::Prompt;
         }
@@ -890,7 +995,7 @@ impl App {
             KeyCode::Char(']') => self.browse.file(true),
             KeyCode::Char('[') => self.browse.file(false),
             KeyCode::Char('m') => self.browse.cycle_parent(),
-            KeyCode::Char(' ') => self.browse.toggle_mark(),
+            KeyCode::Char('M') => self.browse.toggle_mark(),
             KeyCode::Char('E') if self.edit.is_none() && self.pending.is_none() => {
                 if let Some(status) = &self.status
                     && let Some((commit, tip)) = self.browse.edit_target()
@@ -973,6 +1078,9 @@ impl App {
             self.command_key(key);
             return false;
         }
+        if self.binding_key(key) {
+            return false;
+        }
         if let Some(hosted) = &mut self.hosted {
             let exit = hosted.key(key);
             return self.hosted_exit(exit);
@@ -1048,19 +1156,9 @@ impl App {
                 KeyCode::Tab => self.switch_layer(),
                 KeyCode::Char('s') => self.stage_file(true),
                 KeyCode::Char('u') => self.stage_file(false),
+                KeyCode::Char('M') => self.toggle_path_mark(),
                 KeyCode::Char(key @ ('e' | 'd' | 'i')) => self.selected_action(key),
-                KeyCode::Char('c') if self.operation.is_some() => {
-                    self.problem = if self.operation.as_ref().unwrap().allows(Recovery::Continue) {
-                        "Use F5 Continue to finish the active Git operation"
-                    } else {
-                        "Finish the active operation in Git before committing here"
-                    }
-                    .into();
-                }
-                KeyCode::Char('c') => self.prompt(Prompt::Input {
-                    label: "Commit staged changes · message",
-                    action: crate::worktree::Change::Commit,
-                }),
+                KeyCode::Char('c') => self.commit_staged(),
                 KeyCode::Char('b') => self.prompt(Prompt::Input {
                     label: "Create and switch to branch · name",
                     action: crate::worktree::Change::NewBranch,
@@ -1157,6 +1255,21 @@ impl App {
                     self.mode = Mode::Status;
                 }
                 KeyCode::Enter => self.mode = Mode::Status,
+                KeyCode::Up | KeyCode::Down if self.tab != Tab::Status => {
+                    let focus = std::mem::take(&mut self.browse.focus);
+                    self.browse.move_selection(key == KeyCode::Down);
+                    self.browse.focus = focus;
+                }
+                KeyCode::Up if !self.matches.is_empty() => {
+                    self.list.select_previous();
+                    self.prefer_changed_layer();
+                }
+                KeyCode::Down if !self.matches.is_empty() => {
+                    self.list.select(Some(
+                        (self.list.selected().unwrap_or(0) + 1).min(self.matches.len() - 1),
+                    ));
+                    self.prefer_changed_layer();
+                }
                 KeyCode::Backspace => {
                     if self.tab == Tab::Status {
                         self.filter.pop();
@@ -1257,9 +1370,10 @@ impl App {
             Mode::Prompt => match key {
                 KeyCode::Esc => {
                     self.prompt = None;
-                    self.mode = Mode::Status;
+                    self.mode = self.prompt_return;
                 }
-                KeyCode::Enter => self.accept_prompt(),
+                KeyCode::Enter if self.confirmation.ready() => self.accept_prompt(),
+                KeyCode::Up | KeyCode::Down => self.confirmation.scroll(key),
                 KeyCode::Backspace => {
                     self.input.pop();
                 }
@@ -1285,20 +1399,29 @@ impl App {
                 self.draw_picker(frame);
             }
         }
+        self.draw_confirmation(frame);
+        self.draw_binding_menu(frame);
+        let sync = if self.command.is_some() {
+            self.sync_hint()
+        } else {
+            String::new()
+        };
         if let Some(command) = &mut self.command {
             command.draw(
                 frame,
                 &self.launch,
                 self.status.as_ref().map(|s| s.root.as_path()),
+                &sync,
             );
         }
     }
 
     fn draw_local(&mut self, frame: &mut Frame) {
-        let [header, body, footer] = Layout::vertical([
+        let [header, body, footer, commands] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
+            Constraint::Length(if frame.area().width < 76 { 2 } else { 1 }),
         ])
         .areas(frame.area());
         let [left, right] =
@@ -1340,13 +1463,18 @@ impl App {
                 .map_or(&[][..], |status| &status.entries);
             let rows = self.matches.iter().map(|&i| {
                 let entry = &entries[i];
+                let mark = if self.status_marks.contains(&entry.path) {
+                    "*"
+                } else {
+                    " "
+                };
                 if entry.conflicted() {
                     format!(
-                        "{} {}  {} · unmerged",
+                        "{mark}{} {}  {} · unmerged",
                         entry.index, entry.worktree, entry.label
                     )
                 } else {
-                    format!("{} {}  {}", entry.index, entry.worktree, entry.label)
+                    format!("{mark}{} {}  {}", entry.index, entry.worktree, entry.label)
                 }
             });
             frame.render_stateful_widget(
@@ -1453,33 +1581,100 @@ impl App {
             };
             format!(" j/k Scroll   [/] Hunk   {action}   Tab Layer   Esc Files   : Commands")
         } else if self.tab == Tab::Commits && self.browse.focus {
-            " j/k Scroll   [/] Hunk   {/} File   A Apply hunk   Esc Commits   : Commands".into()
+            " j/k Scroll   [/] Hunk   {/} File   Esc Commits   : Commands".into()
+        } else if self.tab == Tab::Branches && self.browse.focus {
+            " j/k Select commit   h/l Pan   Esc Branches   : Commands".into()
         } else if self.tab != Tab::Status {
-            " h/l Tabs   Enter Preview   [/] File   / Filter   : Commands   F4 Settings   ? Help"
-                .into()
+            " h/l Tabs   Enter Preview   / Filter   : Commands   ? Help".into()
         } else {
-            " j/k Move   s Stage   u Unstage   Enter Preview   / Filter   : Commands   F4 Settings   ? Help".into()
+            self.sync_hint()
         };
         frame.render_widget(Paragraph::new(hint), footer);
+        let main = match (self.tab, self.mode, self.browse.focus) {
+            (Tab::Status, Mode::Preview, _) => {
+                "Space Menus · s/u Stage/unstage hunk · Tab Layer · Esc Files"
+            }
+            (Tab::Status, _, _) => {
+                "Space Menus · h/l Tabs · M Mark · s/u Stage/unstage · c Commit · ? Help"
+            }
+            (Tab::Commits, _, true) => {
+                "Space Menus · a/A Apply file/hunk · p Cherry-pick · {/} Files"
+            }
+            (Tab::Commits, _, false) => "Space Menus · M Mark · p Cherry-pick · b Branch · t Tag",
+            (Tab::Branches, _, _) if self.browse.showing_tags() => {
+                "Space t l Back to branches · Space t p Publish tag · Space t d Delete local tag"
+            }
+            (Tab::Branches, _, true) => "Space Menus · o Detach at commit · b Branch · t Tag",
+            (Tab::Branches, _, false) => {
+                "Space Menus · o Switch/track · d Delete merged · n Open review · t Tag"
+            }
+            (Tab::Stash, _, _) => "Space Menus · a Apply · p Pop · d Drop · [/] Files",
+            (Tab::Reviews, _, _) => "Space Menus · r Reconnect · : Choose project",
+        };
+        bindings::draw_hints(frame, commands, main);
         match self.mode {
-            Mode::Help if self.tab == Tab::Status => popup(frame, " Keybindings ", "h/l Tabs; j/k Files; Enter Preview\ns/u Stage/unstage file (list) or highlighted hunk (preview)\n[/] Select hunk; Tab Diff layer; e Editor; d Discard; i Ignore\nUnmerged paths: e Edit; s Mark resolved\nPaused Git: F5 Continue; F6 Abort; F7 Skip (except merge)\nc Commit; b/B Create/switch branch; f Fetch\nz Stash; Z Browse stashes to pop/drop\n/ Filter; : Commands; r Refresh; q Quit; Esc Back\nF4 Settings".into()),
-            Mode::Help => popup(frame, " Keybindings ", "h/l Tabs (scroll in preview); j/k Move; Enter Preview\n[/] Changed file (hunk in focused Commits preview); {/} Commit file\nm Select merge parent; Space Mark; p Cherry-pick or pop stash\nd Delete branch or drop stash; R Reword; S Squash; E Pause to amend (F5/F6)\na Apply file/stash; A Apply highlighted commit hunk\no Checkout; b Branch; t Tag; n Open branch review\n/ Filter; : Commands; r Refresh; F4 Settings".into()),
-            Mode::Prompt => match &self.prompt {
-                Some(Prompt::Input { label, .. }) => popup(frame, " Git action ", format!("{label}\n\n> {}\n\nEnter Apply · Esc Cancel", self.input)),
-                Some(Prompt::Discard { label, untracked, .. }) => popup(frame, " Confirm discard ", format!("{}:\n{label}\n\nEnter Discard · Esc Cancel",
-                    if *untracked { "Delete this untracked file" } else { "Restore worktree from index; keep staged changes" })),
-                Some(Prompt::Browse(action)) => popup(frame, " Confirm Git action ", if action.input {
-                    format!("{}\n\n> {}\n\nEnter Apply · Esc Cancel", action.title, self.input)
-                } else { format!("{}\n\nEnter Apply · Esc Cancel", action.title) }),
-                Some(Prompt::FinishEdit) => {
-                    if let Some(edit) = &self.edit {
-                        popup(frame, " Continue commit amendment ", format!("Apply current staged changes to {} on {}.\nRecovery: refs/sindri/recovery/{}\n\nEnter Apply · Esc Keep editing", edit.commit, edit.branch, edit.tip));
-                    }
-                }
-                None => {}
-            },
+            Mode::Help if self.tab == Tab::Status => popup(frame, " Keybindings ", "h/l Tabs; j/k Files; Enter Preview\nM Mark; s/u Stage/unstage file or highlighted hunk\n[/] Select hunk; Tab Diff layer; e Editor; d Discard; i Ignore\nUnmerged paths: e Edit; s Mark resolved\nPaused Git: F5 Continue; F6 Abort; F7 Skip (except merge)\nc Commit; b/B Create/switch branch; f Fetch; z/Z Stash/browse\nSpace Action menus; / Filter; : Commands; r Refresh; q Quit\nF4 Appearance".into()),
+            Mode::Help => {
+                let detail = match self.tab {
+                    Tab::Commits => "[/] File (hunk in preview); {/} File; m Merge parent\nR Reword; S Squash; E Pause to amend (F5/F6)",
+                    Tab::Branches if self.browse.showing_tags() => "Space t Tag actions and return to branches",
+                    Tab::Branches => "Enter Graph; j/k Select commit; h/l Pan\nSpace b Branch; Space m Merge; Space r Rebase; Space t Tags",
+                    Tab::Stash => "[/] Changed files; Space z Stash actions",
+                    Tab::Reviews | Tab::Status => "",
+                };
+                popup(frame, " Keybindings ", format!("{main}\n\n{detail}\n\nh/l Tabs; j/k Move; Esc Back\n/ Filter; : Commands; r Refresh; F4 Appearance"));
+            }
             _ => {}
         }
+    }
+
+    fn draw_confirmation(&mut self, frame: &mut Frame) {
+        if self.mode != Mode::Prompt {
+            return;
+        }
+        let (title, text, approve) = match &self.prompt {
+            Some(Prompt::Input { label, .. }) => (
+                " Git action ",
+                format!("{label}\n\n> {}\n\nCtrl-O New line", self.input),
+                "Enter Apply",
+            ),
+            Some(Prompt::Discard {
+                label, untracked, ..
+            }) => (
+                " Confirm discard ",
+                format!(
+                    "{}:\n{label}",
+                    if *untracked {
+                        "Delete this untracked file"
+                    } else {
+                        "Restore worktree from index; keep staged changes"
+                    }
+                ),
+                "Enter Discard",
+            ),
+            Some(Prompt::Browse(action)) => (
+                " Confirm Git action ",
+                if action.input {
+                    format!("{}\n\n> {}\n\nCtrl-O New line", action.title, self.input)
+                } else {
+                    action.title.clone()
+                },
+                "Enter Apply",
+            ),
+            Some(Prompt::FinishEdit) => {
+                let Some(edit) = &self.edit else { return };
+                (
+                    " Continue commit amendment ",
+                    format!(
+                        "Apply current staged changes to {} on {}.\nRecovery: refs/sindri/recovery/{}",
+                        edit.commit, edit.branch, edit.tip
+                    ),
+                    "Enter Apply",
+                )
+            }
+            None => return,
+        };
+        self.confirmation.draw(frame, title, text, approve);
     }
 
     fn draw_patch(&self, frame: &mut Frame, area: Rect) {
@@ -1589,8 +1784,66 @@ fn picker_popup(frame: &mut Frame, title: impl Into<ratatui::text::Line<'static>
     .areas(inner)
 }
 
+#[derive(Default)]
+struct Confirmation {
+    offset: u16,
+    last: usize,
+}
+
+impl Confirmation {
+    fn ready(&self) -> bool {
+        usize::from(self.offset) >= self.last
+    }
+
+    fn scroll(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Up => self.offset = self.offset.saturating_sub(1),
+            KeyCode::Down if !self.ready() => self.offset = self.offset.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame, title: &str, text: String, approve: &str) {
+        let screen = frame.area();
+        let width = screen.width.min(76);
+        if width < 8 || screen.height < 3 {
+            self.offset = 0;
+            self.last = 1;
+            return;
+        }
+        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+        let rows = paragraph.line_count(width - 2);
+        let height = screen
+            .height
+            .min(rows.saturating_add(2).clamp(6, 20) as u16);
+        self.last = rows.saturating_sub(usize::from(height - 2));
+        self.offset = usize::from(self.offset).min(self.last) as u16;
+        let hint = if self.ready() {
+            format!(" {approve} · Esc Cancel ")
+        } else {
+            " ↑/↓ Scroll to confirm · Esc Cancel ".into()
+        };
+        let area = centered(screen, width, height);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            paragraph
+                .scroll((self.offset, 0))
+                .block(theme::bordered().title(title).title_bottom(hint)),
+            area,
+        );
+    }
+}
+
 fn popup(frame: &mut Frame, title: &str, text: String) {
-    let area = centered(frame.area(), 72, 12);
+    let screen = frame.area();
+    let width = screen.width.min(76);
+    let content_width = usize::from(width.saturating_sub(2).max(1));
+    let rows: usize = text
+        .split('\n')
+        .map(|line| line.chars().count().max(1).div_ceil(content_width))
+        .sum();
+    let height = rows.saturating_add(3).clamp(12, usize::from(u16::MAX)) as u16;
+    let area = centered(screen, width, height);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(text)
@@ -1636,20 +1889,23 @@ mod tests {
         let mut app = App::new(root.clone(), DiffLayout::default());
         let refresh = |app: &mut App, paths: &[&str]| {
             let (send, receive) = std::sync::mpsc::channel();
-            send.send(Ok(Some(Status {
-                root: root.clone(),
-                branch: "main".into(),
-                entries: paths
-                    .iter()
-                    .map(|&path| status::Entry {
-                        index: '.',
-                        worktree: 'M',
-                        label: path.into(),
-                        path: path.into(),
-                        original: None,
-                    })
-                    .collect(),
-            })))
+            send.send(Ok((
+                Some(Status {
+                    root: root.clone(),
+                    branch: "main".into(),
+                    entries: paths
+                        .iter()
+                        .map(|&path| status::Entry {
+                            index: '.',
+                            worktree: 'M',
+                            label: path.into(),
+                            path: path.into(),
+                            original: None,
+                        })
+                        .collect(),
+                }),
+                None,
+            )))
             .unwrap();
             app.pending = Some(receive);
             app.receive();

@@ -5,11 +5,33 @@ pub(crate) enum ReviewAction<'a> {
     Create { source_branch: &'a str, target_branch: &'a str, head_sha: &'a str, title: &'a str, description: &'a str },
     Comment { number: u64, body: &'a str },
     InlineComment { review: &'a Review, anchor: InlineAnchor<'a>, body: &'a str },
+    Reply { number: u64, thread: &'a str, body: &'a str },
     ResolveThread { number: u64, thread: &'a str, resolved: bool },
     Approve { review: &'a Review },
-    Merge { review: &'a Review },
+    Merge { review: &'a Review, method: MergeMethod },
     AddAssignee { number: u64, actor: &'a Actor },
     RemoveAssignee { number: u64, actor: &'a Actor },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MergeMethod {
+    Default,
+    MergeCommit,
+    Squash,
+    Rebase,
+    NoSquash,
+}
+
+impl MergeMethod {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Existing merge method",
+            Self::MergeCommit => "Merge commit",
+            Self::Squash => "Squash",
+            Self::Rebase => "Rebase",
+            Self::NoSquash => "Do not squash (project merge policy)",
+        }
+    }
 }
 
 pub(crate) struct InlineAnchor<'a> {
@@ -22,7 +44,9 @@ pub(crate) struct InlineAnchor<'a> {
 pub(crate) enum IssueAction<'a> {
     Create { title: &'a str, description: &'a str },
     Comment { number: u64, body: &'a str },
-    Close { number: u64 },
+    State { number: u64, open: bool },
+    Assign { number: u64, assignee: &'a str },
+    AddLabel { number: u64, label: &'a str },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +72,18 @@ struct ResourceState {
     number: u64,
     state: String,
 }
+
+#[derive(Deserialize)]
+struct IssueMetadata {
+    #[serde(flatten)]
+    resource: ResourceState,
+    pull_request: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    assignees: Vec<Actor>,
+}
+
+#[derive(Deserialize)]
+struct Label { name: String }
 
 #[derive(Deserialize)]
 struct GitHubApproval {
@@ -95,30 +131,112 @@ impl ProviderClient {
                 self.check_issue(project, number)?;
                 self.post_comment(project, "issues", number, body)
             }
-            IssueAction::Close { number } => {
+            IssueAction::State { number, open } => {
                 self.check_issue(project, number)?;
                 let url = self.project_url(project, &["issues", &number.to_string()])?;
-                let (method, body) = match self.kind() {
-                    ProviderKind::GitHub => (Method::PATCH, json!({"state": "closed"})),
-                    ProviderKind::GitLab => (Method::PUT, json!({"state_event": "close"})),
+                let (method, body, state) = match self.kind() {
+                    ProviderKind::GitHub => {
+                        let state = if open { "open" } else { "closed" };
+                        (Method::PATCH, json!({"state": state}), state)
+                    }
+                    ProviderKind::GitLab => (
+                        Method::PUT,
+                        json!({"state_event": if open { "reopen" } else { "close" }}),
+                        if open { "opened" } else { "closed" },
+                    ),
                 };
-                let closed: ResourceState = self.write(method, url, Some(&body))?;
-                if closed.number == number && closed.state == "closed" { Ok(Mutation::Applied) } else { Err(ProviderError::OutcomeUnknown) }
+                let result: ResourceState = self.write(method, url, Some(&body))?;
+                if result.number == number && result.state == state { Ok(Mutation::Applied) }
+                else { Err(ProviderError::OutcomeUnknown) }
             }
+            IssueAction::Assign { number, assignee } => self.assign_issue(project, number, assignee),
+            IssueAction::AddLabel { number, label } => self.label_issue(project, number, label),
         }
     }
 
     fn check_issue(&self, project: &Project, number: u64) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Kind { number: u64, pull_request: Option<serde::de::IgnoredAny> }
+        self.issue_snapshot(project, number).map(|_| ())
+    }
+
+    pub(crate) fn issue_exists(&self, project: &Project, number: u64) -> Result<()> {
+        self.verify_write_project(project)?;
+        self.check_issue(project, number)
+    }
+
+    fn issue_snapshot(&self, project: &Project, number: u64) -> Result<IssueMetadata> {
         if number == 0 { return Err(ProviderError::InvalidInput("an issue number is required")); }
-        if self.kind() == ProviderKind::GitHub {
-            let row: Kind = self.get(self.project_url(project, &["issues", &number.to_string()])?)?;
-            if row.number != number || row.pull_request.is_some() {
-                return Err(ProviderError::InvalidInput("selected number is not a GitHub issue"));
+        let row: IssueMetadata = self.get(self.project_url(project, &["issues", &number.to_string()])?)?;
+        if row.resource.number != number || row.pull_request.is_some() {
+            return Err(ProviderError::Stale);
+        }
+        Ok(row)
+    }
+
+    // https://docs.github.com/en/rest/issues/assignees#add-assignees-to-an-issue
+    // https://docs.gitlab.com/api/issues/#edit-an-issue
+    fn assign_issue(&self, project: &Project, number: u64, assignee: &str) -> Result<Mutation> {
+        self.check_issue(project, number)?;
+        let number_text = number.to_string();
+        match self.kind() {
+            ProviderKind::GitHub => {
+                nonblank(assignee, "a GitHub login is required")?;
+                let url = self.project_url(project, &["issues", &number_text, "assignees"])?;
+                #[derive(Deserialize)]
+                struct Assigned {
+                    number: u64,
+                    assignees: Vec<Actor>,
+                    pull_request: Option<serde::de::IgnoredAny>,
+                }
+                let result: Assigned = self.write(Method::POST, url, Some(&json!({"assignees": [assignee]})))?;
+                if result.number == number && result.pull_request.is_none()
+                    && result.assignees.iter().any(|actor| actor.login.eq_ignore_ascii_case(assignee)) {
+                    Ok(Mutation::Applied)
+                } else { Err(ProviderError::OutcomeUnknown) }
+            }
+            ProviderKind::GitLab => {
+                let id = assignee.parse::<u64>().ok().filter(|id| *id != 0)
+                    .ok_or(ProviderError::InvalidInput("a positive GitLab user ID is required"))?;
+                // GitLab Free supports only one issue assignee; replace exactly as confirmed.
+                let url = self.project_url(project, &["issues", &number_text])?;
+                let result: IssueMetadata = self.write(Method::PUT, url, Some(&json!({"assignee_ids": [id]})))?;
+                if result.resource.number == number && result.assignees.len() == 1 && result.assignees[0].id == id {
+                    Ok(Mutation::Applied)
+                } else { Err(ProviderError::OutcomeUnknown) }
             }
         }
-        Ok(())
+    }
+
+    // https://docs.github.com/en/rest/issues/labels#add-labels-to-an-issue
+    // https://docs.gitlab.com/api/labels/#retrieve-a-project-label
+    fn label_issue(&self, project: &Project, number: u64, label: &str) -> Result<Mutation> {
+        nonblank(label, "a label name is required")?;
+        self.check_issue(project, number)?;
+        let number_text = number.to_string();
+        let mut lookup = self.project_url(project, &["labels", label])?;
+        if self.kind() == ProviderKind::GitLab {
+            if label.contains(',') { return Err(ProviderError::InvalidInput("GitLab label names cannot contain commas")); }
+            lookup.query_pairs_mut().append_pair("include_ancestor_groups", "true");
+        }
+        let existing: Label = self.get(lookup)?;
+        if existing.name != label { return Err(ProviderError::Stale); }
+        let applied = match self.kind() {
+            ProviderKind::GitHub => {
+                let url = self.project_url(project, &["issues", &number_text, "labels"])?;
+                let labels: Vec<Label> = self.write(Method::POST, url, Some(&json!({"labels": [label]})))?;
+                labels.iter().any(|row| row.name == label)
+            }
+            ProviderKind::GitLab => {
+                let url = self.project_url(project, &["issues", &number_text])?;
+                #[derive(Deserialize)]
+                struct Labeled {
+                    iid: u64,
+                    labels: Vec<String>,
+                }
+                let result: Labeled = self.write(Method::PUT, url, Some(&json!({"add_labels": label})))?;
+                result.iid == number && result.labels.iter().any(|name| name == label)
+            }
+        };
+        if applied { Ok(Mutation::Applied) } else { Err(ProviderError::OutcomeUnknown) }
     }
 
     pub(crate) fn mutate_review(&self, project: &Project, action: ReviewAction<'_>) -> Result<Mutation> {
@@ -133,9 +251,10 @@ impl ProviderClient {
                 self.post_comment(project, resource, number, body)
             }
             ReviewAction::InlineComment { review, anchor, body } => self.inline_comment(project, review, anchor, body),
+            ReviewAction::Reply { number, thread, body } => self.reply_review(project, number, thread, body),
             ReviewAction::ResolveThread { number, thread, resolved } => self.resolve_thread(project, number, thread, resolved),
             ReviewAction::Approve { review } => self.approve(project, review),
-            ReviewAction::Merge { review } => self.merge(project, review),
+            ReviewAction::Merge { review, method } => self.merge(project, review, method),
             ReviewAction::AddAssignee { number, actor } => self.change_assignee(project, number, actor, true),
             ReviewAction::RemoveAssignee { number, actor } => self.change_assignee(project, number, actor, false),
         }
@@ -210,6 +329,38 @@ impl ProviderClient {
                 confirmed_id(response.notes.first().map_or(0, |note| note.id))
             }
         }
+    }
+
+    // https://docs.github.com/en/rest/pulls/comments#create-a-reply-for-a-review-comment
+    // https://docs.gitlab.com/api/discussions/#add-a-note-to-a-merge-request-thread
+    fn reply_review(&self, project: &Project, number: u64, thread: &str, body: &str) -> Result<Mutation> {
+        nonblank(thread, "a review discussion identifier is required")?;
+        nonblank(body, "a comment body is required")?;
+        self.review_snapshot(project, number)?;
+        let number = number.to_string();
+        let url = match self.kind() {
+            ProviderKind::GitHub => {
+                #[derive(Deserialize)]
+                struct Root { id: u64, in_reply_to_id: Option<u64> }
+                let id = thread.parse::<u64>().ok().filter(|id| *id != 0)
+                    .ok_or(ProviderError::InvalidInput("a positive root comment ID is required"))?;
+                let comments = self.review_url(project, &[&number, "comments"])?;
+                if !self.diff_list::<Root>(comments)?.iter().any(|comment| comment.id == id && comment.in_reply_to_id.is_none()) {
+                    return Err(ProviderError::Stale);
+                }
+                self.review_url(project, &[&number, "comments", &id.to_string(), "replies"])?
+            }
+            ProviderKind::GitLab => {
+                #[derive(Deserialize)]
+                struct Discussion { id: String, individual_note: bool }
+                let url = self.review_url(project, &[&number, "discussions", thread])?;
+                let discussion: Discussion = self.get(url.clone())?;
+                if discussion.id != thread || discussion.individual_note { return Err(ProviderError::Stale); }
+                append(url, &["notes"])?
+            }
+        };
+        let reply: Created = self.write(Method::POST, url, Some(&json!({"body": body})))?;
+        confirmed_id(reply.id)
     }
 
     fn resolve_thread(&self, project: &Project, number: u64, thread: &str, resolved: bool) -> Result<Mutation> {
@@ -298,8 +449,44 @@ impl ProviderClient {
         }
     }
 
+    // https://docs.github.com/en/rest/repos/repos#get-a-repository
+    // https://docs.gitlab.com/api/projects/#retrieve-a-project
+    pub(crate) fn merge_methods(&self, project: &Project) -> Result<Vec<MergeMethod>> {
+        #[derive(Deserialize)]
+        struct Policy {
+            id: u64,
+            allow_merge_commit: Option<bool>,
+            allow_squash_merge: Option<bool>,
+            allow_rebase_merge: Option<bool>,
+            squash_option: Option<String>,
+        }
+        let policy: Policy = self.get(self.project_url(project, &[])?)?;
+        if policy.id != project.id { return Err(ProviderError::Stale); }
+        let methods = match self.kind() {
+            ProviderKind::GitHub => [
+                (policy.allow_merge_commit, MergeMethod::MergeCommit),
+                (policy.allow_squash_merge, MergeMethod::Squash),
+                (policy.allow_rebase_merge, MergeMethod::Rebase),
+            ].into_iter().filter_map(|(allowed, method)| (allowed == Some(true)).then_some(method)).collect(),
+            ProviderKind::GitLab => match policy.squash_option.as_deref() {
+                Some("always") => vec![MergeMethod::Squash],
+                Some("never") => vec![MergeMethod::NoSquash],
+                Some("default_on") => vec![MergeMethod::Squash, MergeMethod::NoSquash],
+                Some("default_off") => vec![MergeMethod::NoSquash, MergeMethod::Squash],
+                _ => Vec::new(),
+            },
+        };
+        if methods.is_empty() {
+            return Err(ProviderError::Unavailable("the provider did not report an available merge method"));
+        }
+        Ok(methods)
+    }
+
     // Both APIs enforce source SHA, but neither can atomically pin the target tip.
-    fn merge(&self, project: &Project, review: &Review) -> Result<Mutation> {
+    fn merge(&self, project: &Project, review: &Review, method: MergeMethod) -> Result<Mutation> {
+        if method != MergeMethod::Default && !self.merge_methods(project)?.contains(&method) {
+            return Err(ProviderError::Unsupported("the selected merge method is not enabled for this project"));
+        }
         self.check_review_revision(project, review)?;
         if review.base_sha.is_empty() {
             return Err(ProviderError::Unavailable("the current destination branch tip must be readable before merging"));
@@ -311,8 +498,14 @@ impl ProviderClient {
             ProviderKind::GitHub => {
                 #[derive(Deserialize)]
                 struct Merged { merged: bool, sha: Option<String> }
+                let method = match method {
+                    MergeMethod::Default | MergeMethod::MergeCommit => "merge",
+                    MergeMethod::Squash => "squash",
+                    MergeMethod::Rebase => "rebase",
+                    MergeMethod::NoSquash => return Err(ProviderError::Unsupported("GitHub requires a concrete merge method")),
+                };
                 let result: Merged = self.write(Method::PUT, url, Some(&json!({
-                    "sha": review.head_sha, "merge_method": "merge",
+                    "sha": review.head_sha, "merge_method": method,
                 }))).map_err(stale_on_conflict)?;
                 if result.merged && result.sha.as_deref().is_some_and(|sha| validate_sha(sha).is_ok()) {
                     Ok(Mutation::Applied)
@@ -324,14 +517,26 @@ impl ProviderClient {
                     iid: u64,
                     state: String,
                     sha: String,
+                    squash_commit_sha: Option<String>,
                     #[serde(default)]
                     merge_when_pipeline_succeeds: bool,
                 }
-                let result: MergeState = self.write(Method::PUT, url, Some(&json!({
-                    "sha": review.head_sha, "auto_merge": false,
-                }))).map_err(stale_on_conflict)?;
+                let mut body = json!({"sha": review.head_sha, "auto_merge": false});
+                match method {
+                    MergeMethod::Squash => body["squash"] = json!(true),
+                    MergeMethod::NoSquash => body["squash"] = json!(false),
+                    MergeMethod::Default => {}
+                    _ => return Err(ProviderError::Unsupported("GitLab uses the project's merge policy")),
+                }
+                let result: MergeState = self.write(Method::PUT, url, Some(&body)).map_err(stale_on_conflict)?;
                 if result.iid != review.number || result.sha != review.head_sha { return Err(ProviderError::OutcomeUnknown); }
-                if result.state == "merged" { Ok(Mutation::Applied) }
+                if result.state == "merged" {
+                    match (method, result.squash_commit_sha.as_deref().filter(|sha| !sha.is_empty())) {
+                        (MergeMethod::Squash, Some(sha)) if validate_sha(sha).is_ok() => Ok(Mutation::Applied),
+                        (MergeMethod::NoSquash, None) | (MergeMethod::Default, _) => Ok(Mutation::Applied),
+                        _ => Err(ProviderError::OutcomeUnknown),
+                    }
+                }
                 else if result.merge_when_pipeline_succeeds { Ok(Mutation::Scheduled) }
                 else { Err(ProviderError::OutcomeUnknown) }
             }
@@ -349,11 +554,17 @@ impl ProviderClient {
         let response: Assignees = match self.kind() {
             ProviderKind::GitHub => {
                 nonblank(&actor.login, "a GitHub assignee login is required")?;
+                let identity: Actor = self.get(self.endpoint(&["users", &actor.login])?)?;
+                if identity.id != actor.id { return Err(ProviderError::Stale); }
                 self.review_snapshot(project, number)?;
                 let url = self.project_url(project, &["issues", &number.to_string(), "assignees"])?;
                 self.write(if add { Method::POST } else { Method::DELETE }, url, Some(&json!({"assignees": [actor.login]})))?
             }
             ProviderKind::GitLab => {
+                let identity: Actor = self.get(self.endpoint(&["users", &actor.id.to_string()])?)?;
+                if identity.id != actor.id || !identity.login.eq_ignore_ascii_case(&actor.login) {
+                    return Err(ProviderError::Stale);
+                }
                 // GitLab's update sets the full list; the API has no compare-and-set for it.
                 let review = self.review_snapshot(project, number)?;
                 let mut ids: Vec<_> = review.assignees.into_iter().map(|item| item.id).filter(|id| *id != actor.id).collect();

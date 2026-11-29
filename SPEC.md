@@ -30,7 +30,7 @@ flowchart TD
 | Start outside a worktree | Open the picker. Offer configured GitHub and GitLab profiles and local results. A hosted profile lists accessible projects, with pagination and search. An empty or unauthorized profile shows the reason and allows switching profiles. |
 | Select a hosted project | Open the provider's default branch and select Commits. Show hosted commits, diffs, branches, review requests, issues and available settings without creating a checkout. Status and Stash explain that they require a checkout. |
 | Request a local-only action in hosted mode | Offer to open a matching checkout or clone to an explicit user-selected destination. Cancel leaves hosted mode unchanged; on success, open the local project but do not automatically perform the pending mutation. |
-| Press `:` | Open a command prompt from any tab. Escape preserves the active project, selection, and filter. |
+| Press `:` | Open the command palette from any tab. Type to fuzzy-filter command names, use `↑` / `↓` or `Ctrl-P` / `Ctrl-N` to move, and press `Enter` to run the highlighted command. Escape preserves the active project, selection, and filter. |
 | Press `F2` in the picker | Choose a host from the `gh` and `glab` login configuration or a Sindri provider profile. Host selection and hosted project search stay in the picker popup until a project is selected. `F3` loads the next page. In all picker lists, typing fuzzy-finds loaded results and `↑` / `↓` or `Ctrl-P` / `Ctrl-N` moves the selection. |
 | Scan for local repositories | Scan configured roots, defaulting to the launch directory if none are set. Root depth = 0; default maximum depth = 2, inclusive. Do not follow directory symlinks or descend into `.git` metadata. Skip unreadable entries and keep the picker usable. Depth limits local scanning, not provider project search. |
 | Match a local remote to a provider | Match host and project path against configured profiles. If multiple remotes or profiles match, show the candidates and let the user choose; never infer write targets from list order. |
@@ -42,7 +42,9 @@ flowchart TD
 | Layout | Full-screen tab bar → Status, Commits, Branches, Pull Requests or Merge Requests, Issues, Stash, Settings where available. Left pane → selection list. Right pane → selection preview. Show current project, local or hosted mode, and focused pane. |
 | Navigation | `↑` / `↓` or `k` / `j` move within the focused list or preview. With list focus, `←` / `→` or `h` / `l` change tabs. With preview focus, those keys scroll horizontally where applicable. `Enter` focuses an interactive preview; `Esc` unwinds a popup, search, or preview focus before any higher-level action. Text input takes precedence over global keys. |
 | Help | `?` toggles a popup showing bindings for the current mode, tab and focus; unavailable actions include a reason. |
+| Action menus | The footer follows the active tab and focused pane. Press `Space` for the bottom command menu, then a family key to see its actions. `Esc` goes back one layer; typing in a filter, picker, or form never opens the menu. Press `M` to mark paths in Status or commits in Commits. A menu selection opens the same confirmation as the direct action when confirmation is required. |
 | Search | `/` filters the current tab's list, case-insensitively, by the labels and identifiers shown there. `Enter` retains the filter; `Esc` while editing restores the previous filter. Filters are per project and tab. Provider-backed lists must either search all supported results or label the filter as limited to loaded results. |
+| Pickers and messages | Use `↑` / `↓` or `Ctrl-P` / `Ctrl-N` in fuzzy lists. In a commit message, `Ctrl-O` adds a line and `Enter` submits. |
 | Diffs | Side-by-side by default, with old and new line numbers and synchronized vertical scrolling. Deletions are red and additions are green in both layouts. Status and Commits share a configurable side-by-side or unified layout. Review requests and Stash use side-by-side. On narrow terminals, horizontal scrolling preserves both sides. Binary, truncated and unavailable patches have a labeled state, not an empty text diff. |
 | Loading and errors | Lists and previews show loading, empty, error and unavailable states separately. Scans, Git reads, and provider requests must not block input. A late response must not replace the active selection's preview. Restore the terminal on exit and when handing it to the editor. |
 
@@ -50,6 +52,7 @@ flowchart TD
 | --- | --- |
 | `host` | Fuzzy-find a configured GitHub or GitLab host, then choose a project. |
 | `project` | Choose a project on the active hosted session or the checkout's uniquely matched host. If no host is available, browse local checkouts (current first, then nested repositories and other discovered checkouts). Escape from the checkout's hosted picker also opens local results. |
+| `clone` / `init` | Enter the source URL and destination for a clone, or the destination for an empty repository. Confirm the exact destination before writing; open it only after Git succeeds. |
 | `fetch` | Fetch from Git's default remote without integrating changes. |
 | `pull [flags]` | Enter optional flags, then pull. Defaults to fast-forward only with no automatic stash. Use `--rebase` or `--no-rebase` to opt into another integration strategy. Also supports `--ff-only`, `--autostash`, `--no-autostash`, and `--prune`; conflicting strategy or stash flags are rejected. A paused operation must finish before another pull. |
 | `push [flags]` | Enter optional flags, then confirm the exact branch and remote. Pushes the current branch to its upstream, or to the same name on `origin` or the sole configured remote with `--set-upstream` or `--dry-run`. Also supports `--atomic`, `--signed`, `--signed=if-asked`, and `--no-signed`. No force pushes. |
@@ -57,6 +60,8 @@ flowchart TD
 | `settings` | Suspend the terminal interface and open Sindri's `config.toml` in the configured editor. |
 
 `fetch`, `pull`, `push`, and `worktree` require an active local checkout.
+
+Use `Space f` / `Space F` / `Space P` for fetch, pull, and push; `Space Z` for worktrees; `Space M` for remotes; and `Space o` to open, clone, or initialize a project. Other families follow the active tab, for example `Space c` for commit actions in Status, `Space l` for history in Commits, and `Space z` for stash actions.
 
 ## Tab behavior
 

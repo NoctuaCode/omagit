@@ -77,6 +77,23 @@ struct IssueRow {
 }
 
 #[derive(Deserialize)]
+struct ListedIssue {
+    #[serde(flatten)]
+    item: IssueRow,
+    #[serde(default)]
+    assignees: Vec<Actor>,
+    #[serde(default)]
+    labels: Vec<IssueLabel>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IssueLabel {
+    GitHub { name: String },
+    GitLab(String),
+}
+
+#[derive(Deserialize)]
 struct GitHubReview {
     #[serde(flatten)]
     item: IssueRow,
@@ -251,6 +268,26 @@ impl ProviderClient {
             .map(|row| HostedBranch { name: row.name, sha: row.commit.sha }).collect())
     }
 
+    // https://docs.github.com/en/rest/repos/repos#list-repository-tags
+    // https://docs.gitlab.com/api/tags/#list-project-repository-tags
+    pub(crate) fn tags(&self, project: &Project) -> Result<Vec<HostedBranch>> {
+        let url = self.project_url(project, match self.kind() {
+            ProviderKind::GitHub => &["tags"], ProviderKind::GitLab => &["repository", "tags"],
+        })?;
+        // Both APIs include the commit even when the tag itself is annotated.
+        Ok(self.list::<BranchRow>(url)?.into_iter()
+            .map(|row| HostedBranch { name: row.name, sha: row.commit.sha }).collect())
+    }
+
+    pub(crate) fn commits_at(&self, project: &Project, tip: &str) -> Result<Vec<HostedCommit>> {
+        validate_sha(tip)?;
+        let commits = self.commits(project, Some(tip))?;
+        if commits.first().is_none_or(|commit| commit.sha != tip) {
+            return Err(ProviderError::Stale);
+        }
+        Ok(commits)
+    }
+
     pub(super) fn branch_tip(&self, project: &Project, branch: &str) -> Result<String> {
         let row: BranchRow = self.get(self.branch_url(project, &[branch])?)?;
         if row.name != branch { return Err(ProviderError::Stale); }
@@ -271,7 +308,16 @@ impl ProviderClient {
             ProviderKind::GitHub => { url.query_pairs_mut().append_pair("state", "all"); }
             ProviderKind::GitLab => { url.query_pairs_mut().append_pair("scope", "all"); }
         }
-        Ok(self.list::<IssueRow>(url)?.into_iter().filter(|row| row.pull_request.is_none()).map(IssueRow::into_issue).collect())
+        Ok(self.list::<ListedIssue>(url)?.into_iter()
+            .filter(|row| row.item.pull_request.is_none())
+            .map(|row| {
+                let mut issue = row.item.into_issue();
+                issue.assignees = row.assignees;
+                issue.labels = row.labels.into_iter().map(|label| match label {
+                    IssueLabel::GitHub { name } | IssueLabel::GitLab(name) => name,
+                }).collect();
+                issue
+            }).collect())
     }
 
     pub(crate) fn reviews(&self, project: &Project) -> Result<Vec<Review>> {
@@ -335,8 +381,10 @@ impl ProviderClient {
                     Some((note.id, threads.get(note.node_id.as_deref()?)?))
                 }).collect();
                 comments.extend(notes.into_iter().map(|row| {
-                    let thread = roots.get(&row.in_reply_to_id.unwrap_or(row.id));
+                    let root = row.in_reply_to_id.unwrap_or(row.id);
+                    let thread = roots.get(&root);
                     let mut comment = row.into_comment(thread.map(|thread| thread.id.clone()));
+                    comment.reply_target = Some(root.to_string());
                     comment.resolved = thread.map(|thread| thread.is_resolved);
                     comment
                 }));
@@ -356,7 +404,9 @@ impl ProviderClient {
         let mut notes = Vec::new();
         for thread in self.list::<Discussion>(url)? {
             notes.extend(thread.notes.into_iter().filter(|row| !row.system).map(|row| {
-                row.into_comment((!thread.individual_note).then(|| thread.id.clone()))
+                let mut comment = row.into_comment((!thread.individual_note).then(|| thread.id.clone()));
+                comment.reply_target = comment.thread.clone();
+                comment
             }));
         }
         Ok(notes)
@@ -447,7 +497,7 @@ fn login(actor: Option<Actor>) -> String { actor.map(|actor| actor.login).unwrap
 impl IssueRow {
     fn into_issue(self) -> Issue {
         Issue { number: self.number, title: self.title, state: self.state, author: login(self.author),
-            description: self.description, web_url: self.web_url }
+            description: self.description, web_url: self.web_url, assignees: Vec::new(), labels: Vec::new() }
     }
 }
 
@@ -482,7 +532,7 @@ impl Note {
             Some(position) => (position.old_path.or(position.new_path), position.old_line),
             None => (self.path, self.line),
         };
-        Comment { id: self.id, author: login(self.author), body: self.body, path, line, thread, resolved: self.resolved }
+        Comment { id: self.id, author: login(self.author), body: self.body, path, line, thread, resolved: self.resolved, reply_target: None }
     }
 }
 

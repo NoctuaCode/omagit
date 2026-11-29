@@ -35,6 +35,12 @@ pub(crate) enum ProjectSetting<'a> {
     RequireSignatures { branch: &'a str, before: bool, after: bool },
 }
 
+#[derive(Default)]
+pub(crate) struct SettingsPermissions {
+    pub protections: bool,
+    pub automation: bool,
+}
+
 #[derive(Deserialize)]
 struct ProtectedGitLabBranch {
     name: String,
@@ -176,8 +182,44 @@ impl ProviderClient {
         Ok(response)
     }
 
+    // https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets
+    // https://docs.gitlab.com/user/permissions/
+    pub(crate) fn settings_permissions(&self, project: &Project) -> Result<SettingsPermissions> {
+        #[derive(Deserialize)]
+        struct Access { access_level: u32 }
+        #[derive(Deserialize)]
+        struct Permissions {
+            admin: Option<bool>,
+            maintain: Option<bool>,
+            push: Option<bool>,
+            project_access: Option<Access>,
+            group_access: Option<Access>,
+        }
+        #[derive(Deserialize)]
+        struct ProjectAccess { id: u64, permissions: Option<Permissions> }
+        let access: ProjectAccess = self.get(self.project_url(project, &[])?)?;
+        if access.id != project.id { return Err(ProviderError::Stale); }
+        let Some(access) = access.permissions else { return Ok(SettingsPermissions::default()); };
+        Ok(match self.kind() {
+            ProviderKind::GitHub => SettingsPermissions {
+                protections: access.admin == Some(true),
+                automation: [access.admin, access.maintain, access.push].contains(&Some(true)),
+            },
+            ProviderKind::GitLab => {
+                let maintainer = [access.project_access, access.group_access]
+                    .into_iter().flatten().any(|role| role.access_level >= 40);
+                SettingsPermissions { protections: maintainer, automation: maintainer }
+            }
+        })
+    }
+
     pub(crate) fn update_settings(&self, project: &Project, setting: ProjectSetting<'_>) -> Result<Mutation> {
-        self.verify_write_project(project)?;
+        let permissions = self.settings_permissions(project)?;
+        let allowed = match &setting {
+            ProjectSetting::AllowForcePush { .. } | ProjectSetting::RequireSignatures { .. } => permissions.protections,
+            _ => permissions.automation,
+        };
+        if !allowed { return Err(ProviderError::Forbidden); }
         match setting {
             ProjectSetting::CreateVariable { key, scope, value } => self.create_variable(project, key, scope, value, false),
             ProjectSetting::CreateMaskedVariable { key, scope, value } => self.create_variable(project, key, scope, value, true),

@@ -177,6 +177,8 @@ pub(crate) struct Issue {
     pub author: String,
     pub description: Option<String>,
     pub web_url: String,
+    pub assignees: Vec<Actor>,
+    pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,12 +189,13 @@ pub(crate) struct Comment {
     pub path: Option<String>,
     pub line: Option<u64>,
     pub thread: Option<String>,
+    pub reply_target: Option<String>,
     pub resolved: Option<bool>,
 }
 
-pub(crate) use collaboration::{InlineAnchor, IssueAction, Mutation, ReviewAction};
+pub(crate) use collaboration::{InlineAnchor, IssueAction, MergeMethod, Mutation, ReviewAction};
 pub(crate) use credentials::cli_profiles;
-pub(crate) use settings::{BranchProtection, ProjectSetting, Variable};
+pub(crate) use settings::{BranchProtection, ProjectSetting, SettingsPermissions, Variable};
 
 pub(crate) struct ProjectPage {
     pub projects: Vec<Project>,

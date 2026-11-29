@@ -18,9 +18,11 @@ use ratatui::{
 use crate::{
     config::DiffLayout,
     diff,
-    history::{self, Branch, ChangedFile, Commit, Stash},
+    history::{self, Branch, ChangedFile, Commit, HistorySource, Stash, Tag},
     status,
 };
+
+const HISTORY_PAGE: usize = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Tab {
@@ -56,8 +58,9 @@ impl Tab {
 }
 
 enum Items {
-    Commits(Vec<Commit>),
+    Commits(Vec<Commit>, Option<String>),
     Branches(Vec<Branch>),
+    Tags(Vec<Tag>),
     Stashes(Vec<Stash>, Option<Vec<u8>>),
 }
 
@@ -83,6 +86,11 @@ pub(super) struct Action {
 pub(super) struct Browse {
     items: Option<Items>,
     load: Option<Receiver<io::Result<Items>>>,
+    history: HistorySource,
+    paging: bool,
+    last_page: bool,
+    page_problem: String,
+    tags: bool,
     detail: Option<Detail>,
     preview: Option<(usize, usize, usize, Receiver<io::Result<Detail>>)>,
     request: Option<(usize, usize, usize)>,
@@ -99,6 +107,10 @@ pub(super) struct Browse {
 
 impl Browse {
     pub(super) fn reset(&mut self, root: &Path, tab: Tab, filter: String) {
+        if tab == Tab::Commits {
+            self.start_history(root, HistorySource::Head, filter);
+            return;
+        }
         *self = Self {
             filter,
             ..Self::default()
@@ -107,20 +119,103 @@ impl Browse {
         let root = root.to_owned();
         thread::spawn(move || {
             let result = match tab {
-                Tab::Commits => history::commits(&root, None, 300).map(Items::Commits),
+                Tab::Commits | Tab::Status | Tab::Reviews => return,
                 Tab::Branches => history::branches(&root).map(Items::Branches),
                 Tab::Stash => crate::stash::list(&root)
                     .map(|(items, snapshot)| Items::Stashes(items, snapshot)),
-                Tab::Status | Tab::Reviews => return,
             };
             let _ = send.send(result);
         });
         self.load = Some(receive);
     }
 
+    pub(super) fn reload(&mut self, root: &Path, tab: Tab) {
+        if self.tags {
+            self.tags = false;
+            self.show_tags(root);
+        } else if tab == Tab::Commits {
+            self.start_history(root, self.history.clone(), self.filter.clone());
+        } else {
+            self.reset(root, tab, self.filter.clone());
+        }
+    }
+
+    pub(super) fn showing_tags(&self) -> bool {
+        self.tags
+    }
+
+    pub(super) fn show_tags(&mut self, root: &Path) {
+        let filter = std::mem::take(&mut self.filter);
+        if self.tags {
+            self.reset(root, Tab::Branches, filter);
+            return;
+        }
+        *self = Self {
+            filter,
+            tags: true,
+            ..Self::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let root = root.to_owned();
+        thread::spawn(move || {
+            let _ = send.send(history::tags(&root).map(Items::Tags));
+        });
+        self.load = Some(receive);
+    }
+
+    pub(super) fn open_history(&mut self, root: &Path, source: HistorySource) {
+        self.start_history(root, source, String::new());
+    }
+
+    fn start_history(&mut self, root: &Path, source: HistorySource, filter: String) {
+        *self = Self {
+            filter,
+            history: source,
+            ..Self::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let root = root.to_owned();
+        let source = self.history.clone();
+        thread::spawn(move || {
+            let result = history::head_oid(&root).and_then(|head| {
+                history::history_page(&root, &source, head.as_deref(), 0, HISTORY_PAGE + 1)
+                    .map(|items| Items::Commits(items, head))
+            });
+            let _ = send.send(result);
+        });
+        self.load = Some(receive);
+    }
+
+    pub(super) fn load_older(&mut self, root: &Path) -> Result<(), &'static str> {
+        if self.load.is_some() {
+            return Err("History is still loading");
+        }
+        let Some(Items::Commits(items, head)) = &self.items else {
+            return Err("No loaded history; open HEAD history or search again");
+        };
+        if self.last_page || items.is_empty() {
+            return Err("No older entries in this history");
+        }
+        let skip = items.len() - 1;
+        let (send, receive) = mpsc::channel();
+        let root = root.to_owned();
+        let source = self.history.clone();
+        let head = head.clone();
+        thread::spawn(move || {
+            let result =
+                history::history_page(&root, &source, head.as_deref(), skip, HISTORY_PAGE + 2)
+                    .map(|items| Items::Commits(items, head));
+            let _ = send.send(result);
+        });
+        self.paging = true;
+        self.page_problem.clear();
+        self.load = Some(receive);
+        Ok(())
+    }
+
     fn labels(&self) -> Vec<String> {
         match &self.items {
-            Some(Items::Commits(items)) => items
+            Some(Items::Commits(items, _)) => items
                 .iter()
                 .map(|item| {
                     format!(
@@ -145,6 +240,16 @@ impl Browse {
                     )
                 })
                 .collect(),
+            Some(Items::Tags(items)) => items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{} {}",
+                        short(&item.oid),
+                        status::display(item.name.as_bytes())
+                    )
+                })
+                .collect(),
             Some(Items::Stashes(items, _)) => items
                 .iter()
                 .map(|item| format!("{} {}", item.selector, item.subject))
@@ -163,6 +268,9 @@ impl Browse {
     }
 
     fn selection(&self) -> Option<usize> {
+        if self.filter.is_empty() {
+            return self.list.selected();
+        }
         self.matches()
             .get(self.list.selected()?)
             .map(|(index, _)| *index)
@@ -187,17 +295,45 @@ impl Browse {
         {
             self.load = None;
             match result {
+                Ok(Items::Commits(incoming, head)) => {
+                    if self.paging {
+                        if let Some(Items::Commits(existing, _)) = &mut self.items
+                            && let Some((anchor, older)) = incoming.split_first()
+                            && existing.last() == Some(anchor)
+                        {
+                            self.last_page = older.len() <= HISTORY_PAGE;
+                            existing.extend(incoming.into_iter().skip(1).take(HISTORY_PAGE));
+                            if self.list.selected().is_none() && !self.matches().is_empty() {
+                                self.list.select(Some(0));
+                            }
+                        } else {
+                            self.page_problem =
+                                "History changed; reopen it before loading older entries".into();
+                        }
+                    } else {
+                        self.last_page = incoming.len() <= HISTORY_PAGE;
+                        let mut incoming = incoming;
+                        incoming.truncate(HISTORY_PAGE);
+                        self.items = Some(Items::Commits(incoming, head));
+                        self.refilter();
+                    }
+                }
                 Ok(items) => {
                     self.items = Some(items);
                     self.refilter();
                 }
+                Err(error) if self.paging => self.page_problem = clean(&error.to_string()),
                 Err(error) => self.problem = clean(&error.to_string()),
             }
+            self.paging = false;
             changed = true;
         }
-        let wanted = self
-            .selection()
-            .map(|index| (index, self.file, self.parent));
+        let wanted = if self.tags {
+            None
+        } else {
+            self.selection()
+                .map(|index| (index, self.file, self.parent))
+        };
         if self.request != wanted {
             self.request = wanted;
             self.detail = None;
@@ -224,7 +360,7 @@ impl Browse {
             let (send, job) = mpsc::channel();
             let root = root.to_owned();
             match &self.items {
-                Some(Items::Commits(items)) => {
+                Some(Items::Commits(items, _)) => {
                     let oid = items[index].oid.clone();
                     let parent = (parent != 0).then_some(parent);
                     thread::spawn(move || {
@@ -267,7 +403,7 @@ impl Browse {
                         let _ = send.send(result);
                     });
                 }
-                None => return changed,
+                Some(Items::Tags(_)) | None => return changed,
             }
             self.preview = Some((index, file, parent, job));
         }
@@ -333,7 +469,7 @@ impl Browse {
 
     pub(super) fn cycle_parent(&mut self) {
         if let Some(index) = self.selection()
-            && let Some(Items::Commits(items)) = &self.items
+            && let Some(Items::Commits(items, _)) = &self.items
         {
             let count = items[index].parents.len();
             if count > 1 {
@@ -345,7 +481,7 @@ impl Browse {
     }
     pub(super) fn toggle_mark(&mut self) {
         if let Some(index) = self.selection()
-            && let Some(Items::Commits(items)) = &self.items
+            && let Some(Items::Commits(items, _)) = &self.items
         {
             let oid = &items[index].oid;
             if let Some(position) = self.selected.iter().position(|item| item == oid) {
@@ -354,6 +490,95 @@ impl Browse {
                 self.selected.push(oid.clone());
             }
         }
+    }
+
+    pub(super) fn branch_target(&self) -> Option<Branch> {
+        let Some(Items::Branches(branches)) = &self.items else {
+            return None;
+        };
+        if self.focus {
+            return None;
+        }
+        branches.get(self.selection()?).cloned()
+    }
+
+    pub(super) fn revision_target(&self) -> Option<String> {
+        let index = self.selection()?;
+        let id = match self.items.as_ref()? {
+            Items::Commits(commits, _) => &commits.get(index)?.oid,
+            Items::Branches(_) if self.focus => {
+                if self.request != Some((index, self.file, self.parent)) {
+                    return None;
+                }
+                let Some(Detail::Graph { commits, .. }) = &self.detail else {
+                    return None;
+                };
+                &commits.get(self.graph_node)?.oid
+            }
+            Items::Branches(branches) => &branches.get(index)?.oid,
+            Items::Tags(tags) => &tags.get(index)?.oid,
+            Items::Stashes(..) => return None,
+        };
+        Some(id.clone())
+    }
+
+    pub(super) fn selected_tag(&self) -> Option<Tag> {
+        let Some(Items::Tags(tags)) = &self.items else {
+            return None;
+        };
+        tags.get(self.selection()?).cloned()
+    }
+
+    pub(super) fn selected_stash(&self) -> Option<Stash> {
+        let Some(Items::Stashes(stashes, _)) = &self.items else {
+            return None;
+        };
+        stashes.get(self.selection()?).cloned()
+    }
+
+    pub(super) fn revert_action(&self, branch: &str) -> Result<Action, &'static str> {
+        let Some(Items::Commits(commits, Some(head))) = &self.items else {
+            return Err("A checked-out branch and selected commit are required");
+        };
+        if branch == "(detached)" {
+            return Err("Check out a local branch before reverting");
+        }
+        let item = self
+            .selection()
+            .and_then(|index| commits.get(index))
+            .ok_or("Select a commit to revert")?;
+        let oid = item.oid.clone();
+        let mainline = if item.parents.len() > 1 {
+            let parent = self
+                .parent
+                .checked_sub(1)
+                .and_then(|index| item.parents.get(index))
+                .ok_or("Press m to choose a mainline parent before reverting a merge")?;
+            Some((self.parent, parent.clone()))
+        } else {
+            None
+        };
+        let mut title = format!("Revert commit {oid}\nOn branch {branch} at {head}");
+        if let Some((number, parent)) = &mainline {
+            title.push_str(&format!("\nMainline parent {number}: {parent}"));
+        }
+        let branch = branch.to_owned();
+        let head = head.clone();
+        Ok(Action {
+            title,
+            input: false,
+            run: Box::new(move |root, _| {
+                history::revert(
+                    root,
+                    &branch,
+                    &head,
+                    &oid,
+                    mainline
+                        .as_ref()
+                        .map(|(number, parent)| (*number, parent.as_str())),
+                )
+            }),
+        })
     }
 
     pub(super) fn local_branch(&self) -> Option<(String, String)> {
@@ -365,7 +590,10 @@ impl Browse {
     }
 
     pub(super) fn edit_target(&self) -> Option<(String, String)> {
-        let Some(Items::Commits(commits)) = &self.items else {
+        if !matches!(self.history, HistorySource::Head) {
+            return None;
+        }
+        let Some(Items::Commits(commits, _)) = &self.items else {
             return None;
         };
         Some((
@@ -377,9 +605,12 @@ impl Browse {
     pub(super) fn action(&self, key: char, layout: DiffLayout, branch: &str) -> Option<Action> {
         let index = self.selection()?;
         match self.items.as_ref()? {
-            Items::Commits(commits) => {
+            Items::Commits(commits, _) => {
                 let item = &commits[index];
                 if matches!(key, 'R' | 'S') {
+                    if !matches!(self.history, HistorySource::Head) {
+                        return None;
+                    }
                     let branch = branch.to_owned();
                     let tip = commits.first()?.oid.clone();
                     let selected = self.selected.clone();
@@ -489,10 +720,8 @@ impl Browse {
             }
             Items::Branches(branches) => {
                 let branch = branches[index].clone();
-                if self.focus
-                    && let Some(Detail::Graph { commits, .. }) = &self.detail
-                {
-                    return commit_action(&commits.get(self.graph_node)?.oid, key);
+                if self.focus {
+                    return commit_action(&self.revision_target()?, key);
                 }
                 let label = status::display(branch.name.as_bytes());
                 match key {
@@ -557,7 +786,27 @@ impl Browse {
         layout: DiffLayout,
         tab: Tab,
     ) {
-        let list = super::theme::bordered().title(tab.label());
+        let title = if self.tags {
+            "Branches · Tags".to_owned()
+        } else if tab == Tab::Commits {
+            match &self.history {
+                HistorySource::Head => tab.label().to_owned(),
+                HistorySource::Reflog => "Commits · HEAD reflog".into(),
+                HistorySource::Ref(value) => format!("Commits · ref: {}", clean(value)),
+                HistorySource::Path(value) => format!("Commits · path: {}", clean(value)),
+                HistorySource::Author(value) => format!("Commits · author: {}", clean(value)),
+                HistorySource::Message(value) => format!("Commits · message: {}", clean(value)),
+                HistorySource::Oid(value) => format!("Commits · object ID: {}", clean(value)),
+            }
+        } else {
+            tab.label().to_owned()
+        };
+        let mut list = super::theme::bordered().title(title);
+        if self.paging {
+            list = list.title_bottom("Loading older entries…");
+        } else if !self.page_problem.is_empty() {
+            list = list.title_bottom(self.page_problem.as_str());
+        }
         let rows: Vec<_> = self
             .matches()
             .into_iter()
@@ -582,19 +831,22 @@ impl Browse {
                 &mut self.list,
             );
         }
-        let title = match (&self.items, self.selection()) {
-            (Some(Items::Commits(items)), Some(index)) => format!(
-                " {} · {} · {} · parent {} ",
+        let selected = self.selection();
+        let title = match (&self.items, selected) {
+            (Some(Items::Commits(items, _)), Some(index)) => format!(
+                " {} · {} · {} · parent {}{} ",
                 short(&items[index].oid),
                 clean(&items[index].author),
                 clean(&items[index].date),
-                self.parent.max(1)
+                self.parent.max(1),
+                if self.parent == 0 { "" } else { " (mainline)" },
             ),
             (Some(Items::Stashes(items, _)), Some(index)) => format!(
                 " {} · {} ",
                 clean(&items[index].selector),
                 clean(&items[index].date)
             ),
+            (Some(Items::Tags(_)), _) => " Tag reference ".into(),
             _ => " Commit graph ".into(),
         };
         let block = super::theme::bordered().title(title);
@@ -640,6 +892,16 @@ impl Browse {
                 self.scroll.1,
             ),
             None => {
+                if let (Some(Items::Tags(tags)), Some(index)) = (&self.items, selected) {
+                    let tag = &tags[index];
+                    let reference = status::display(tag.reference.as_bytes());
+                    frame.render_widget(
+                        Paragraph::new(format!("{reference}\n{}", tag.oid))
+                            .wrap(Wrap { trim: false }),
+                        body,
+                    );
+                    return;
+                }
                 let text = if !self.problem.is_empty() {
                     &self.problem
                 } else if self.preview.is_some() || self.load.is_some() {

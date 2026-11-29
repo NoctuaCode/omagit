@@ -17,6 +17,7 @@ use ratatui::{
 };
 
 use super::{
+    bindings::{Group, draw_hints},
     browse::{draw_graph, draw_patch, graph_rows, highlight_hunk, jump_hunk},
     fuzzy_match, header_tab, picker_popup, popup,
 };
@@ -26,8 +27,8 @@ use crate::{
     history::Commit,
     provider::{
         Actor, BranchProtection, HostedBranch, HostedCommit, HostedFile, Issue, IssueAction,
-        Mutation, Project, ProjectSetting, ProviderClient, ProviderKind, Review, ReviewAction,
-        Variable,
+        MergeMethod, Mutation, Project, ProjectSetting, ProviderClient, ProviderKind, Review,
+        ReviewAction, SettingsPermissions, Variable,
     },
     status,
 };
@@ -72,10 +73,80 @@ struct Context {
     project: Project,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsCategory {
+    Protections,
+    Variables,
+    Secrets,
+}
+
+impl SettingsCategory {
+    const ALL: [Self; 3] = [Self::Protections, Self::Variables, Self::Secrets];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Protections => "branch protections",
+            Self::Variables => "variables",
+            Self::Secrets => "secrets",
+        }
+    }
+}
+
 struct Settings {
     protections: Vec<BranchProtection>,
     variables: Vec<Variable>,
     unavailable: Vec<&'static str>,
+    permissions: SettingsPermissions,
+}
+
+impl Settings {
+    fn available(&self, category: SettingsCategory) -> bool {
+        !self.unavailable.contains(&category.name())
+    }
+
+    fn category(&self, index: usize) -> SettingsCategory {
+        match index.checked_sub(self.protections.len()) {
+            None => SettingsCategory::Protections,
+            Some(i) if self.variables[i].secret => SettingsCategory::Secrets,
+            Some(_) => SettingsCategory::Variables,
+        }
+    }
+}
+
+enum ChoiceKind {
+    CommitRefs {
+        tags: bool,
+        refs: Vec<HostedBranch>,
+    },
+    MergeMethods {
+        review: Review,
+        methods: Vec<MergeMethod>,
+    },
+}
+
+struct Choice {
+    kind: ChoiceKind,
+    filter: String,
+    list: ListState,
+}
+
+impl Choice {
+    fn rows(&self) -> Vec<(usize, String)> {
+        let rows = match &self.kind {
+            ChoiceKind::CommitRefs { tags, refs } => refs
+                .iter()
+                .map(|item| format!("{} · {}", full_ref(*tags, &item.name), short(&item.sha)))
+                .collect::<Vec<_>>(),
+            ChoiceKind::MergeMethods { methods, .. } => {
+                methods.iter().map(|method| method.label().into()).collect()
+            }
+        };
+        let query = self.filter.to_lowercase();
+        rows.into_iter()
+            .enumerate()
+            .filter(|(_, row)| fuzzy_match(row, &query))
+            .collect()
+    }
 }
 
 enum Page {
@@ -115,6 +186,10 @@ enum Event {
     BranchGraph(Vec<String>),
     Protection(usize, BranchProtection),
     Applied(Mutation),
+    Choose(ChoiceKind),
+    Prompt(Prompt),
+    LocalBranch(String, Prompt),
+    ReviewCheckout(PathBuf, Prompt),
     OpenLocal(PathBuf),
 }
 
@@ -142,6 +217,8 @@ pub(super) struct Hosted {
     tab: Tab,
     settings_available: bool,
     settings_probe: Option<Receiver<bool>>,
+    settings_category: Option<SettingsCategory>,
+    commit_ref: Option<(String, String)>,
     layout: DiffLayout,
     filter: String,
     filters: Vec<(Tab, String)>,
@@ -161,6 +238,8 @@ pub(super) struct Hosted {
     scroll: (u16, u16),
     show_diff: bool,
     prompt: Option<Prompt>,
+    confirmation: super::Confirmation,
+    choice: Option<Choice>,
     fields: String,
     local: Option<PathBuf>,
     source: Option<HostedBranch>,
@@ -234,6 +313,8 @@ impl Hosted {
             tab: Tab::Commits,
             settings_available: false,
             settings_probe: None,
+            settings_category: None,
+            commit_ref: None,
             layout,
             filter: String::new(),
             filters: Vec::new(),
@@ -253,6 +334,8 @@ impl Hosted {
             scroll: (0, 0),
             show_diff: true,
             prompt: None,
+            confirmation: super::Confirmation::default(),
+            choice: None,
             fields: String::new(),
             local,
             source: None,
@@ -287,10 +370,323 @@ impl Hosted {
         &self.filter
     }
 
+    pub(super) fn filtering(&self) -> bool {
+        self.editing_filter.is_some() || self.choice.is_some()
+    }
+
+    pub(super) fn bindings_ready(&self) -> bool {
+        !self.picking()
+            && self.busy.is_none()
+            && !self.write_pending
+            && self.prompt.is_none()
+            && self.choice.is_none()
+            && !self.help
+            && self.editing_filter.is_none()
+    }
+
+    pub(super) fn binding_groups(&self) -> &[Group] {
+        const BRANCHES: &[Group] = &[
+            ('N', "Review", &[('n', "New from source branch")]),
+            ('P', "Publish", &[('p', "Publish local source")]),
+        ];
+        if self.context().is_none() {
+            return &[];
+        }
+        match self.tab {
+            Tab::Reviews => &[(
+                'N',
+                "Review",
+                &[
+                    ('c', "Comment"),
+                    ('i', "Inline comment"),
+                    ('I', "Reply to thread"),
+                    ('R', "Resolve or reopen thread"),
+                    ('a', "Approve"),
+                    ('m', "Choose merge method"),
+                    ('w', "Local worktree"),
+                    ('+', "Add assignee"),
+                    ('-', "Remove assignee"),
+                ],
+            )],
+            Tab::Branches => {
+                &BRANCHES[..if self.source.is_some() && self.local.is_some() {
+                    2
+                } else {
+                    1
+                }]
+            }
+            Tab::Issues => &[(
+                'i',
+                "Issue",
+                &[
+                    ('n', "New"),
+                    ('c', "Comment"),
+                    ('x', "Close"),
+                    ('r', "Reopen"),
+                    ('a', "Assign"),
+                    ('l', "Add label"),
+                    ('b', "Create local branch"),
+                ],
+            )],
+            Tab::Commits => &[(
+                'l',
+                "History",
+                &[
+                    ('b', "Browse branch"),
+                    ('t', "Browse tag"),
+                    ('d', "Return to default branch"),
+                ],
+            )],
+            Tab::Settings => &[(
+                'S',
+                "Project settings",
+                &[
+                    ('p', "Branch protections"),
+                    ('v', "Variables"),
+                    ('s', "Secrets / masked variables"),
+                ],
+            )],
+            Tab::Status | Tab::Stash => &[(
+                'C',
+                "Checkout",
+                &[
+                    ('o', "Open matching checkout"),
+                    ('c', "Clone to a new directory"),
+                ],
+            )],
+        }
+    }
+
+    pub(super) fn binding(&mut self, family: char, key: char) -> Exit {
+        if !self.bindings_ready() {
+            return Exit::Stay;
+        }
+        match (self.tab, family, key) {
+            (Tab::Branches, 'N', 'n') => self.mutation('n'),
+            (Tab::Branches, 'P', 'p') => self.mutation('P'),
+            (Tab::Reviews, 'N', 'm') => self.choose_merge(),
+            (Tab::Reviews, 'N', 'i') => self.mutation('I'),
+            (Tab::Reviews, 'N', 'I') => self.mutation('y'),
+            (Tab::Reviews, 'N', 'c' | 'R' | 'a' | 'w' | '+' | '-') => self.mutation(key),
+            (Tab::Issues, 'i', 'b') => self.start_issue_branch(),
+            (Tab::Issues, 'i', 'n' | 'c' | 'x' | 'r' | 'a' | 'l') => self.mutation(key),
+            (Tab::Commits, 'l', 'b' | 't') => self.choose_refs(key == 't'),
+            (Tab::Commits, 'l', 'd') => {
+                self.commit_ref = None;
+                self.problem.clear();
+                self.load_page();
+            }
+            (Tab::Settings, 'S', 'p') => self.select_settings(SettingsCategory::Protections),
+            (Tab::Settings, 'S', 'v') => self.select_settings(SettingsCategory::Variables),
+            (Tab::Settings, 'S', 's') => self.select_settings(SettingsCategory::Secrets),
+            (Tab::Status | Tab::Stash, 'C', 'o') => self.open_checkout(),
+            (Tab::Status | Tab::Stash, 'C', 'c') => self.mutation('n'),
+            _ => {}
+        }
+        Exit::Stay
+    }
+
+    fn offer(&mut self, prompt: Prompt) {
+        zeroize::Zeroize::zeroize(&mut self.fields);
+        self.confirmation = super::Confirmation::default();
+        self.prompt = Some(prompt);
+    }
+
+    fn choose_refs(&mut self, tags: bool) {
+        let Some(ctx) = self.context().cloned() else {
+            return;
+        };
+        self.problem.clear();
+        self.work(move || {
+            let client = &ctx.session.client;
+            let refs = if tags {
+                client.tags(&ctx.project)
+            } else {
+                client.branches(&ctx.project)
+            }
+            .map_err(err)?;
+            if refs.is_empty() {
+                return Err(if tags {
+                    "No hosted tags"
+                } else {
+                    "No hosted branches"
+                }
+                .into());
+            }
+            Ok(Event::Choose(ChoiceKind::CommitRefs { tags, refs }))
+        });
+    }
+
+    fn choose_merge(&mut self) {
+        let (Some(ctx), Some(review)) = (
+            self.context().cloned(),
+            self.detail
+                .as_ref()
+                .and_then(|detail| detail.review.clone()),
+        ) else {
+            self.problem = "Select a review with loaded details first".into();
+            return;
+        };
+        if review.base_sha.is_empty() || !matches!(review.state.as_str(), "open" | "opened") {
+            self.problem = "Merging requires an open review and a readable target branch".into();
+            return;
+        }
+        self.problem.clear();
+        self.work(move || {
+            let methods = ctx
+                .session
+                .client
+                .merge_methods(&ctx.project)
+                .map_err(err)?;
+            Ok(Event::Choose(ChoiceKind::MergeMethods { review, methods }))
+        });
+    }
+
+    fn choice_key(&mut self, key: KeyCode) {
+        let choice = self.choice.as_mut().unwrap();
+        match key {
+            KeyCode::Esc => self.choice = None,
+            KeyCode::Enter => {
+                let Some((index, _)) = choice
+                    .list
+                    .selected()
+                    .and_then(|i| choice.rows().into_iter().nth(i))
+                else {
+                    return;
+                };
+                let Some(ctx) = self.context().cloned() else {
+                    return;
+                };
+                match self.choice.take().unwrap().kind {
+                    ChoiceKind::CommitRefs { tags, mut refs } => {
+                        let item = refs.swap_remove(index);
+                        self.commit_ref = Some((full_ref(tags, &item.name), item.sha));
+                        self.focus = false;
+                        self.load_page();
+                    }
+                    ChoiceKind::MergeMethods { review, methods } => {
+                        self.offer(merge_prompt(ctx, review, methods[index]));
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let count = choice.rows().len();
+                if count != 0 {
+                    let current = choice.list.selected().unwrap_or(0);
+                    choice.list.select(Some(if key == KeyCode::Up {
+                        current.saturating_sub(1)
+                    } else {
+                        (current + 1).min(count - 1)
+                    }));
+                }
+            }
+            KeyCode::Backspace => {
+                choice.filter.pop();
+                choice.list.select(Some(0));
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                choice.filter.push(c);
+                choice.list.select(Some(0));
+            }
+            _ => {}
+        }
+    }
+
+    fn select_settings(&mut self, category: SettingsCategory) {
+        let View::Project(_, Some(Page::Settings(settings))) = &self.view else {
+            self.problem = "Project settings are not loaded; press r to refresh".into();
+            return;
+        };
+        if !settings.available(category) {
+            self.problem = format!("{} unavailable on this project or account", category.name());
+            return;
+        }
+        self.settings_category = Some(category);
+        self.filter.clear();
+        self.problem.clear();
+        self.focus = false;
+        self.clear_selection();
+        self.load_detail();
+    }
+
+    fn start_issue_branch(&mut self) {
+        let (View::Project(ctx, Some(Page::Issues(issues))), Some(index)) =
+            (&self.view, self.selected())
+        else {
+            self.problem = "Select an issue first".into();
+            return;
+        };
+        let ctx = ctx.clone();
+        let number = issues[index].number;
+        let root = self.local.clone();
+        let launch = self.launch.clone();
+        self.problem.clear();
+        self.work(move || {
+            if let Some(root) = root
+                && checkout_matches(&root, &ctx.project)?
+            {
+                Ok(Event::Prompt(issue_branch_prompt(ctx, number, root)?))
+            } else {
+                Ok(Event::Prompt(Prompt {
+                    title: "Issue branch requires a matching checkout · enter its path".into(),
+                    input: true,
+                    hidden: false,
+                    run: Box::new(move |path| {
+                        let root = status::root(&launch.join(path))
+                            .map_err(err)?
+                            .ok_or("Not a Git checkout")?;
+                        Ok(Event::Prompt(issue_branch_prompt(ctx, number, root)?))
+                    }),
+                }))
+            }
+        });
+    }
+
+    fn open_checkout(&mut self) {
+        let Some(ctx) = self.context().cloned() else {
+            return;
+        };
+        let root = self.local.clone();
+        let launch = self.launch.clone();
+        self.problem.clear();
+        self.work(move || {
+            if let Some(path) = root
+                && checkout_matches(&path, &ctx.project)?
+            {
+                Ok(Event::Prompt(Prompt {
+                    title: format!(
+                        "Open matching checkout?\n{}",
+                        clean(&path.to_string_lossy())
+                    ),
+                    input: false,
+                    hidden: false,
+                    run: Box::new(move |_| {
+                        require_matching_checkout(&path, &ctx.project)?;
+                        Ok(Event::OpenLocal(path))
+                    }),
+                }))
+            } else {
+                Ok(Event::Prompt(Prompt {
+                    title: "Open matching checkout · enter its path (no clone)".into(),
+                    input: true,
+                    hidden: false,
+                    run: Box::new(move |path| {
+                        let root = status::root(&launch.join(path))
+                            .map_err(err)?
+                            .ok_or("Not a Git checkout")?;
+                        require_matching_checkout(&root, &ctx.project)?;
+                        Ok(Event::OpenLocal(root))
+                    }),
+                }))
+            }
+        });
+    }
+
     pub(super) fn tab_direction(&self, key: KeyCode) -> Option<bool> {
         if self.focus
             || self.help
             || self.prompt.is_some()
+            || self.choice.is_some()
             || self.editing_filter.is_some()
             || self.writing()
         {
@@ -398,6 +794,15 @@ impl Hosted {
                 }
             }
             Ok(Event::Page(page)) => {
+                if let Page::Settings(settings) = &page
+                    && self
+                        .settings_category
+                        .is_none_or(|category| !settings.available(category))
+                {
+                    self.settings_category = SettingsCategory::ALL
+                        .into_iter()
+                        .find(|&category| settings.available(category));
+                }
                 if let View::Project(_, current) = &mut self.view {
                     *current = Some(page);
                 }
@@ -425,6 +830,26 @@ impl Hosted {
                     }
                 };
                 self.load_page();
+            }
+            Ok(Event::Choose(kind)) => {
+                self.choice = Some(Choice {
+                    kind,
+                    filter: String::new(),
+                    list: ListState::default().with_selected(Some(0)),
+                });
+            }
+            Ok(Event::Prompt(prompt)) => self.offer(prompt),
+            Ok(Event::LocalBranch(branch, backlink)) => {
+                self.problem = format!(
+                    "Created local branch {} without switching or pushing",
+                    clean(&branch)
+                );
+                self.offer(backlink);
+            }
+            Ok(Event::ReviewCheckout(path, worktree)) => {
+                self.local = Some(path);
+                self.problem = "Cloned checkout; confirm the separate detached worktree".into();
+                self.offer(worktree);
             }
             Ok(Event::OpenLocal(path)) => return (true, Exit::Local(path)),
             Err(error) => self.problem = clean(&error),
@@ -490,6 +915,14 @@ impl Hosted {
         self.rows()
             .into_iter()
             .enumerate()
+            .filter(|(index, _)| {
+                let (Some(category), View::Project(_, Some(Page::Settings(settings)))) =
+                    (self.settings_category, &self.view)
+                else {
+                    return true;
+                };
+                settings.category(*index) == category
+            })
             .filter(|(_, name)| {
                 if self.picking() {
                     fuzzy_match(name, &filter)
@@ -528,26 +961,26 @@ impl Hosted {
             *page = None;
         }
         let tab = self.tab;
+        let tip = self.commit_ref.as_ref().map(|(_, sha)| sha.clone());
         self.work(move || {
             let Context {
                 session: Session { client, .. },
                 project,
             } = ctx;
             let result = match tab {
-                Tab::Commits => client
-                    .commits(&project, project.default_branch.as_deref())
-                    .map(Page::Commits),
+                Tab::Commits => match tip {
+                    Some(tip) => client.commits_at(&project, &tip),
+                    None => client.commits(&project, None),
+                }
+                .map(Page::Commits),
                 Tab::Branches => client.branches(&project).map(Page::Branches),
                 Tab::Reviews => client.reviews(&project).map(Page::Reviews),
                 Tab::Issues => client.issues(&project).map(Page::Issues),
                 Tab::Settings => {
                     let protections = client.protected_branches(&project);
                     let variables = client.variables(&project);
-                    let secrets = if matches!(ctx.session.kind, ProviderKind::GitHub) {
-                        Some(client.secrets(&project))
-                    } else {
-                        None
-                    };
+                    let secrets = (ctx.session.kind == ProviderKind::GitHub)
+                        .then(|| client.secrets(&project));
                     let mut unavailable = Vec::new();
                     if protections.is_err() {
                         unavailable.push("branch protections");
@@ -555,15 +988,18 @@ impl Hosted {
                     if variables.is_err() {
                         unavailable.push("variables");
                     }
-                    if secrets.as_ref().is_some_and(Result::is_err) {
+                    if secrets.as_ref().map_or(variables.is_err(), Result::is_err) {
                         unavailable.push("secrets");
                     }
                     let mut values = variables.unwrap_or_default();
-                    values.extend(secrets.and_then(Result::ok).unwrap_or_default());
+                    if let Some(Ok(secrets)) = secrets {
+                        values.extend(secrets);
+                    }
                     Ok(Page::Settings(Settings {
                         protections: protections.unwrap_or_default(),
                         variables: values,
                         unavailable,
+                        permissions: client.settings_permissions(&project).unwrap_or_default(),
                     }))
                 }
                 Tab::Status | Tab::Stash => Ok(Page::LocalRequired),
@@ -631,8 +1067,14 @@ impl Hosted {
                 self.work(move || {
                     let client = &ctx.session.client;
                     let review = client.review(&ctx.project, number).map_err(err)?;
-                    let files = client.review_files(&ctx.project, &review).map_err(err)?;
-                    let comments = client.review_comments(&ctx.project, number).map_err(err)?;
+                    let (files, diff_notice) = match client.review_files(&ctx.project, &review) {
+                        Ok(files) => (files, String::new()),
+                        Err(error) => (Vec::new(), format!("\nDiff unavailable: {error}")),
+                    };
+                    let comments = client.review_comments(&ctx.project, number).map_or_else(
+                        |error| format!("Comments unavailable: {error}"),
+                        comment_text,
+                    );
                     let assignees = review
                         .assignees
                         .iter()
@@ -640,7 +1082,7 @@ impl Hosted {
                         .collect::<Vec<_>>()
                         .join(", ");
                     let text = format!(
-                        "{} [{}]\n{} → {}\nHead: {}\nMerge status: {}\nAssignees: {}\n\n{}\n\n{}",
+                        "{} [{}]\n{} → {}\nHead: {}\nMerge status: {}{diff_notice}\nAssignees: {}\n\n{}\n\n{comments}",
                         review.title,
                         review.state,
                         review.source_branch,
@@ -649,7 +1091,6 @@ impl Hosted {
                         review.merge_status.as_deref().unwrap_or("Unavailable"),
                         assignees,
                         review.description.as_deref().unwrap_or("No description"),
-                        comment_text(comments)
                     );
                     let approval = client.approval_status(&ctx.project, &review).map_or_else(
                         |_| "Approval state unavailable".into(),
@@ -673,10 +1114,16 @@ impl Hosted {
                 let item = &items[index];
                 let number = item.number;
                 let text = format!(
-                    "{} [{}]\n{}\n\n{}",
+                    "{} [{}]\n{}\nAssignees: {}\nLabels: {}\n\n{}",
                     item.title,
                     item.state,
                     item.author,
+                    item.assignees
+                        .iter()
+                        .map(|actor| actor.login.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    item.labels.join(", "),
                     item.description.as_deref().unwrap_or("No description")
                 );
                 self.work(move || {
@@ -785,6 +1232,8 @@ impl Hosted {
                     Tab::Commits
                 };
                 self.settings_available = false;
+                self.settings_category = None;
+                self.commit_ref = None;
                 self.filter.clear();
                 self.filters.clear();
                 self.clear_selection();
@@ -845,6 +1294,26 @@ impl Hosted {
         self.load_page();
     }
 
+    fn start_review_worktree(&mut self, ctx: Context, review: Review) {
+        if !valid_oid(&review.head_sha) {
+            self.problem = "Review head is unavailable; refresh before creating a worktree".into();
+            return;
+        }
+        let root = self.local.clone();
+        let launch = self.launch.clone();
+        self.problem.clear();
+        self.work(move || {
+            let prompt = if let Some(root) = root
+                && checkout_matches(&root, &ctx.project)?
+            {
+                worktree_prompt(ctx, &review, root)
+            } else {
+                clone_prompt(ctx, launch, Some(review))
+            };
+            Ok(Event::Prompt(prompt))
+        });
+    }
+
     fn mutation(&mut self, key: char) {
         let View::Project(ctx, Some(page)) = &self.view else {
             return;
@@ -867,19 +1336,30 @@ impl Hosted {
                             .and_then(|file| inline_prompt(ctx, review, file))
                     })
                 } else if key == 'w' {
-                    item.map(|review| match self.local.clone() {
-                        Some(root) => worktree_prompt(ctx, review, root),
-                        None => clone_prompt(ctx, self.launch.clone()),
-                    })
+                    if let Some(review) = item.cloned() {
+                        self.start_review_worktree(ctx, review);
+                    } else {
+                        self.problem = "Select a review first".into();
+                    }
+                    return;
+                } else if key == 'm' {
+                    self.detail
+                        .as_ref()
+                        .and_then(|detail| detail.review.clone())
+                        .filter(|review| {
+                            !review.base_sha.is_empty()
+                                && matches!(review.state.as_str(), "open" | "opened")
+                        })
+                        .map(|review| merge_prompt(ctx, review, MergeMethod::Default))
                 } else {
                     review_action(ctx, key, item)
                 }
             }
-            Page::Branches(_) if key == 'n' && self.source.is_some() => Some(create_review(
-                ctx,
-                self.source.as_ref().unwrap(),
-                self.local.clone(),
-            )),
+            Page::Branches(_) if key == 'n' && self.source.is_some() => self
+                .source
+                .as_ref()
+                .zip(self.local.clone())
+                .map(|(source, root)| create_review(ctx, source, Some(root))),
             Page::Branches(_) if key == 'P' => self
                 .source
                 .as_ref()
@@ -890,29 +1370,28 @@ impl Hosted {
             }
             Page::Settings(settings) => settings_action(ctx, key, settings, selected),
             Page::LocalRequired if key == 'o' => {
-                if let Some(path) = self.local.clone() {
-                    Some(Prompt {
-                        title: format!(
-                            "Open existing local checkout?\n{}\nUse n instead to clone this hosted project.",
-                            clean(&path.to_string_lossy())
-                        ),
-                        input: false,
-                        hidden: false,
-                        run: Box::new(move |_| {
-                            require_matching_checkout(&path, &ctx.project)?;
-                            Ok(Event::OpenLocal(path))
-                        }),
-                    })
-                } else {
-                    Some(clone_prompt(ctx, self.launch.clone()))
-                }
+                self.open_checkout();
+                return;
             }
-            Page::LocalRequired if key == 'n' => Some(clone_prompt(ctx, self.launch.clone())),
+            Page::LocalRequired if key == 'n' => Some(clone_prompt(ctx, self.launch.clone(), None)),
             _ => None,
         };
         if let Some(action) = action {
-            zeroize::Zeroize::zeroize(&mut self.fields);
-            self.prompt = Some(action);
+            self.offer(action);
+        } else if matches!(self.tab, Tab::Reviews) && matches!(key, 'I' | 'm') {
+            self.problem = if key == 'I' {
+                "Select a review file with a loaded patch to anchor an inline comment".into()
+            } else {
+                "Select a review with a readable target branch; refresh to load details".into()
+            };
+        } else if self.tab == Tab::Branches && key == 'P' {
+            self.problem = "Choose a local source branch before publishing".into();
+        } else if self.tab == Tab::Settings && matches!(key, 'n' | 'N' | 'e' | 'd' | 'f' | 'g') {
+            self.problem = "Action unavailable for this account, category, or selection".into();
+        } else if self.tab == Tab::Issues && matches!(key, 'c' | 'x' | 'r' | 'a' | 'l') {
+            self.problem = "Select an issue first".into();
+        } else if self.tab == Tab::Reviews && matches!(key, 'c' | 'R' | 'a' | 'y' | '+' | '-') {
+            self.problem = "Select a review first".into();
         }
     }
 
@@ -984,7 +1463,9 @@ impl Hosted {
         if i != next {
             self.list.select(Some(next));
             self.clear_detail();
-            self.load_detail();
+            if self.editing_filter.is_none() {
+                self.load_detail();
+            }
         }
     }
 
@@ -1007,7 +1488,6 @@ impl Hosted {
                     }
                     KeyCode::Char(':') => Exit::Command,
                     KeyCode::Char('q') => return Exit::Quit,
-                    KeyCode::Esc if !self.local_reviews => Exit::Picker,
                     _ => Exit::Stay,
                 }
             };
@@ -1018,13 +1498,17 @@ impl Hosted {
             }
             return Exit::Stay;
         }
+        if self.choice.is_some() {
+            self.choice_key(key);
+            return Exit::Stay;
+        }
         if self.prompt.is_some() {
             match key {
                 KeyCode::Esc => {
                     zeroize::Zeroize::zeroize(&mut self.fields);
                     self.prompt = None;
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if self.confirmation.ready() => {
                     let prompt = self.prompt.take().unwrap();
                     if !prompt.input || !self.fields.trim().is_empty() {
                         let fields = std::mem::take(&mut self.fields);
@@ -1035,6 +1519,7 @@ impl Hosted {
                         self.prompt = Some(prompt);
                     }
                 }
+                KeyCode::Up | KeyCode::Down => self.confirmation.scroll(key),
                 KeyCode::Backspace => {
                     self.fields.pop();
                 }
@@ -1048,7 +1533,15 @@ impl Hosted {
                 KeyCode::Esc => {
                     self.filter = self.editing_filter.take().unwrap();
                 }
-                KeyCode::Enter => self.editing_filter = None,
+                KeyCode::Enter => {
+                    self.editing_filter = None;
+                    self.load_detail();
+                    return Exit::Stay;
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    self.move_list(key == KeyCode::Down);
+                    return Exit::Stay;
+                }
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
@@ -1067,7 +1560,6 @@ impl Hosted {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('/') => self.editing_filter = Some(self.filter.clone()),
             KeyCode::Esc if self.focus => self.focus = false,
-            KeyCode::Esc if !self.local_reviews => return Exit::Picker,
             KeyCode::Enter => self.open_selected(),
             KeyCode::Right | KeyCode::Char('l') => self.scroll.1 = self.scroll.1.saturating_add(1),
             KeyCode::Left | KeyCode::Char('h') => self.scroll.1 = self.scroll.1.saturating_sub(1),
@@ -1181,10 +1673,16 @@ impl Hosted {
     }
 
     pub(super) fn draw(&mut self, frame: &mut Frame, local_title: Option<Line<'_>>) {
-        let [heading, body, footer] = Layout::vertical([
+        let [heading, body, footer, commands] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
+            Constraint::Length(match frame.area().width {
+                0..=31 => 4,
+                32..=47 => 3,
+                48..=75 => 2,
+                _ => 1,
+            }),
         ])
         .areas(frame.area());
         let [left, right] =
@@ -1208,9 +1706,20 @@ impl Hosted {
                         clean(&ctx.project.path),
                         clean(&ctx.session.actor.login)
                     ));
+                    if self.tab == Tab::Commits
+                        && let Some((reference, sha)) = &self.commit_ref
+                    {
+                        title.push_span(format!("· {} at {} ", clean(reference), short(sha)));
+                    }
                     title
                 });
-                (title, self.tab.name(ctx.session.kind))
+                (
+                    title,
+                    match (self.tab, self.settings_category) {
+                        (Tab::Settings, Some(category)) => category.name(),
+                        _ => self.tab.name(ctx.session.kind),
+                    },
+                )
             }
         };
         frame.render_widget(
@@ -1265,7 +1774,7 @@ impl Hosted {
             (View::Project(_, Some(Page::Settings(settings))), None) if !settings.unavailable.is_empty() => {
                 frame.render_widget(Paragraph::new(format!("Unavailable: {}", settings.unavailable.join(", "))), inner);
             }
-            (View::Project(_, Some(Page::LocalRequired)), _) => frame.render_widget(Paragraph::new("This tab requires a local checkout. Press n to choose a clone destination, or o to return to your existing local checkout." ).wrap(Wrap { trim: false }), inner),
+            (View::Project(_, Some(Page::LocalRequired)), _) => frame.render_widget(Paragraph::new("This tab requires a local checkout. Open a matching checkout or confirm a new clone; neither performs a pending action." ).wrap(Wrap { trim: false }), inner),
             (View::Project(_, Some(Page::Branches(_))), _) => {
                 if let Some(rows) = &self.branch_graph {
                     draw_graph(frame, inner, rows, usize::from(self.scroll.0), self.focus, self.scroll.1);
@@ -1300,7 +1809,7 @@ impl Hosted {
         } else if !self.problem.is_empty() {
             self.problem.clone()
         } else if self.busy.is_some() {
-            " Waiting for provider…   h/l Tabs   : Commands".into()
+            " Waiting for provider or Git…   h/l Tabs   : Commands".into()
         } else if self.tab == Tab::Commits && self.focus && self.show_diff {
             " j/k Scroll   [/] Hunk   {/} File   Tab Commit details   Esc Commits   ? Help".into()
         } else if self.tab == Tab::Branches && self.focus {
@@ -1310,49 +1819,126 @@ impl Hosted {
                 .into()
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
+        let hints = match self.tab {
+            Tab::Reviews if self.context().is_none() => {
+                " Space o p Choose project  Space o h Choose host  r Refresh"
+            }
+            Tab::Reviews => " Space N Review  c Comment  I Inline  a Approve  m Merge  w Worktree",
+            Tab::Commits => {
+                " Space l History (branch/tag)  [/] Hunk or file  Tab Details  r Refresh"
+            }
+            Tab::Branches if self.source.is_some() && self.local.is_some() => {
+                " Space N Review  Space P Publish  n New review  P Publish local source"
+            }
+            Tab::Branches => " Space N Review  n New review  Enter Commit graph",
+            Tab::Issues => " Space i Issue actions  n New  c Comment  x Close",
+            Tab::Status | Tab::Stash => " Space C Checkout  o Open checkout  n Clone",
+            Tab::Settings => match (&self.view, self.settings_category) {
+                (
+                    View::Project(ctx, Some(Page::Settings(settings))),
+                    Some(SettingsCategory::Protections),
+                ) if settings.permissions.protections => match ctx.session.kind {
+                    ProviderKind::GitLab => " Space S Categories  f Toggle force-push permission",
+                    ProviderKind::GitHub => " Space S Categories  g Toggle required signatures",
+                },
+                (
+                    View::Project(_, Some(Page::Settings(settings))),
+                    Some(SettingsCategory::Variables),
+                ) if settings.permissions.automation => {
+                    " Space S Categories  n New variable  e Edit  d Delete"
+                }
+                (
+                    View::Project(ctx, Some(Page::Settings(settings))),
+                    Some(SettingsCategory::Secrets),
+                ) if settings.permissions.automation => match ctx.session.kind {
+                    ProviderKind::GitLab => {
+                        " Space S Categories  N New masked variable  e Edit  d Delete"
+                    }
+                    ProviderKind::GitHub => " Space S Categories  N Set secret  d Delete",
+                },
+                _ => " Space S Settings categories  r Refresh",
+            },
+        };
+        draw_hints(frame, commands, hints);
         if self.help {
             let keys = match self.tab {
                 Tab::Reviews => {
-                    "c Comment · I Inline comment · R Resolve/reopen thread\na Approve · m Merge · w Local worktree\n+ Add assignee · - Remove assignee\n[/] Change file · Tab Description/comments"
+                    "c Comment · I Inline comment · Space N I Reply · R Resolve/reopen\na Approve · m Merge · Space N m Choose method · w Worktree\n+ Add assignee · - Remove assignee · [/] File · Tab Description/comments"
                 }
-                Tab::Issues => "n New issue · c Comment · x Close issue",
+                Tab::Issues => {
+                    "n New issue · c Comment · x Close\nSpace i Reopen, assign, add label or create a local branch"
+                }
                 Tab::Settings => {
-                    "n Create variable · N Set secret/masked variable\ne Replace variable · d Delete selected value\nf Toggle force push · g Toggle required signatures"
+                    "Space S Choose protections, variables or secrets\nn Create variable · N Set secret or masked variable\ne Replace variable · d Delete selected value\nf Toggle force push (GitLab) · g Toggle signatures (GitHub)"
                 }
-                Tab::Branches => {
-                    "n Open review from selected branch\nP Publish the chosen local source branch (separate confirmation)"
+                Tab::Branches if self.source.is_some() && self.local.is_some() => {
+                    "n or Space N n Open review from the pinned local source\nP Publish the chosen local source branch (separate confirmation)"
                 }
+                Tab::Branches => "n or Space N n Open review from selected hosted branch",
                 Tab::Status | Tab::Stash => "n Clone · o Open existing checkout",
                 Tab::Commits => {
-                    "[/] Change file (hunk in focused diff) · {/} Change file · Tab Commit details"
+                    "Space l Choose a branch or tag\n[/] Change file (hunk in focused diff) · {/} Change file · Tab Commit details"
                 }
             };
             popup(
                 frame,
                 " Hosted keybindings ",
                 format!(
-                    "{keys}\n\nj/k Move · h/l Tabs or horizontal scroll\nEnter Focus · Esc Back · / Filter · : Commands · F4 Settings"
+                    "{keys}\n\nj/k Move · h/l Tabs or horizontal scroll\nEnter Focus · Esc Unfocus · / Filter · : Commands · F4 Settings"
                 ),
             );
         }
-        if let Some(prompt) = &self.prompt {
-            popup(
-                frame,
-                " Confirm operation ",
-                if prompt.input {
-                    let visible = if prompt.hidden {
-                        "•".repeat(self.fields.chars().count())
-                    } else {
-                        self.fields.clone()
-                    };
-                    format!(
-                        "{}\n\n> {}\n\nEnter Confirm · Esc Cancel",
-                        prompt.title, visible
-                    )
-                } else {
-                    format!("{}\n\nEnter Confirm · Esc Cancel", prompt.title)
-                },
+        if let Some(choice) = &mut self.choice {
+            let title = match &choice.kind {
+                ChoiceKind::CommitRefs { tags: false, .. } => {
+                    " Browse hosted branch · loaded refs ".into()
+                }
+                ChoiceKind::CommitRefs { tags: true, .. } => {
+                    " Browse hosted tag · loaded refs ".into()
+                }
+                ChoiceKind::MergeMethods { review, .. } => {
+                    format!(" Merge method for #{} ", review.number)
+                }
+            };
+            let [input, results, footer] = picker_popup(frame, title);
+            frame.render_widget(
+                Paragraph::new(format!("Filter > {}", clean(&choice.filter))),
+                input,
             );
+            let rows: Vec<_> = choice
+                .rows()
+                .into_iter()
+                .map(|(_, row)| clean(&row))
+                .collect();
+            if rows.is_empty() {
+                frame.render_widget(Paragraph::new("No matching choices"), results);
+            } else {
+                frame.render_stateful_widget(
+                    List::new(rows)
+                        .highlight_symbol("› ")
+                        .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
+                    results,
+                    &mut choice.list,
+                );
+            }
+            frame.render_widget(
+                Paragraph::new("↑/↓ or Ctrl-P/N · Enter Select · Esc Cancel"),
+                footer,
+            );
+        }
+        if let Some(prompt) = &self.prompt {
+            let text = if prompt.input {
+                let visible = if prompt.hidden {
+                    "•".repeat(self.fields.chars().count().min(48))
+                } else {
+                    self.fields.clone()
+                };
+                format!("{}\n\n> {}", prompt.title, visible)
+            } else {
+                prompt.title.clone()
+            };
+            self.confirmation
+                .draw(frame, " Confirm operation ", text, "Enter Confirm");
         }
     }
 }
@@ -1515,6 +2101,22 @@ fn issue_action(ctx: Context, key: char, issue: Option<&Issue>) -> Option<Prompt
         ('n', _) => ("Create issue · enter title | description".into(), true),
         ('c', Some(number)) => (format!("Comment on issue #{number}"), true),
         ('x', Some(number)) => (format!("Close issue #{number}"), false),
+        ('r', Some(number)) => (format!("Reopen issue #{number}"), false),
+        ('a', Some(number)) => (
+            match ctx.session.kind {
+                ProviderKind::GitHub => {
+                    format!("Add assignee to issue #{number} · enter GitHub login")
+                }
+                ProviderKind::GitLab => format!(
+                    "Assign issue #{number} to one GitLab user · enter user ID (replaces existing assignees)"
+                ),
+            },
+            true,
+        ),
+        ('l', Some(number)) => (
+            format!("Add existing label to issue #{number} · enter label name"),
+            true,
+        ),
         _ => return None,
     };
     Some(prompt(ctx.clone(), title, input, move |fields| {
@@ -1530,8 +2132,17 @@ fn issue_action(ctx: Context, key: char, issue: Option<&Issue>) -> Option<Prompt
                 number: number.unwrap(),
                 body: &fields,
             },
-            _ => IssueAction::Close {
+            'a' => IssueAction::Assign {
                 number: number.unwrap(),
+                assignee: fields.trim(),
+            },
+            'l' => IssueAction::AddLabel {
+                number: number.unwrap(),
+                label: fields.trim(),
+            },
+            _ => IssueAction::State {
+                number: number.unwrap(),
+                open: key == 'r',
             },
         };
         ctx.session
@@ -1542,22 +2153,114 @@ fn issue_action(ctx: Context, key: char, issue: Option<&Issue>) -> Option<Prompt
     }))
 }
 
+fn issue_branch_prompt(ctx: Context, number: u64, root: PathBuf) -> Result<Prompt, String> {
+    require_matching_checkout(&root, &ctx.project)?;
+    let head = checkout_head(&root)?;
+    let title = format!(
+        "Create a local branch for issue #{number} at {}\nCheckout: {}\nEnter the new branch name (no switch or push)",
+        head,
+        clean(&root.to_string_lossy()),
+    );
+    Ok(prompt(ctx.clone(), title, true, move |branch| {
+        let branch = branch.trim();
+        let reference = format!("refs/heads/{branch}");
+        crate::index::checked(status::git(&root).args(["check-ref-format", &reference]))
+            .map_err(|_| "Invalid branch name")?;
+        ctx.session
+            .client
+            .issue_exists(&ctx.project, number)
+            .map_err(err)?;
+        require_matching_checkout(&root, &ctx.project)?;
+        if checkout_head(&root)? != head {
+            return Err("Checkout HEAD changed; confirm from the new revision".into());
+        }
+        crate::index::checked(status::git(&root).args([
+            "branch",
+            "--no-track",
+            "--",
+            branch,
+            &head,
+        ]))
+        .map_err(err)?;
+        let body = format!(
+            "Created local branch {branch} at {head} for this issue. It has not been pushed."
+        );
+        let title = format!(
+            "Local branch created. Post this separate backlink on issue #{number}?\n{}",
+            clean(&body)
+        );
+        let backlink = prompt(ctx.clone(), title, false, move |_| {
+            ctx.session
+                .client
+                .mutate_issue(
+                    &ctx.project,
+                    IssueAction::Comment {
+                        number,
+                        body: &body,
+                    },
+                )
+                .map(Event::Applied)
+                .map_err(err)
+        });
+        Ok(Event::LocalBranch(branch.into(), backlink))
+    }))
+}
+
+fn checkout_head(root: &Path) -> Result<String, String> {
+    let output =
+        crate::index::checked(status::git(root).args(["rev-parse", "--verify", "HEAD^{commit}"]))
+            .map_err(err)?;
+    let head = std::str::from_utf8(&output).map_err(err)?.trim_end();
+    if !valid_oid(head) {
+        return Err("Git did not report a complete checkout commit identity".into());
+    }
+    Ok(head.to_owned())
+}
+
+fn merge_prompt(ctx: Context, review: Review, method: MergeMethod) -> Prompt {
+    let label = if method == MergeMethod::Default {
+        match ctx.session.kind {
+            ProviderKind::GitHub => MergeMethod::MergeCommit.label(),
+            ProviderKind::GitLab => "Merge request's current setting and project policy",
+        }
+    } else {
+        method.label()
+    };
+    let title = format!(
+        "Merge #{} · {label}\nHead: {}\nTarget: {} at {}\nThe provider cannot atomically guard the destination.",
+        review.number,
+        clean(&review.head_sha),
+        clean(&review.target_branch),
+        clean(&review.base_sha),
+    );
+    prompt(ctx.clone(), title, false, move |_| {
+        ctx.session
+            .client
+            .mutate_review(
+                &ctx.project,
+                ReviewAction::Merge {
+                    review: &review,
+                    method,
+                },
+            )
+            .map(Event::Applied)
+            .map_err(err)
+    })
+}
+
 fn review_action(ctx: Context, key: char, review: Option<&Review>) -> Option<Prompt> {
     let item = review?;
     let number = item.number;
-    let head = item.head_sha.clone();
-    let destination = item.target_branch.clone();
     let (title, input) = match key {
-        'a' => (format!("Approve #{number} at {head}"), false),
-        'm' => (
-            format!(
-                "Merge #{number} at {} into {}\nThe provider cannot atomically guard destination changes.",
-                short(&head),
-                clean(&destination)
-            ),
+        'a' => (
+            format!("Approve #{number} at {}", clean(&item.head_sha)),
             false,
         ),
         'c' => (format!("Post comment on review #{number}"), true),
+        'y' => (
+            format!("Reply on review #{number} · enter reply ID from the comments | message"),
+            true,
+        ),
         '+' => (
             format!("Add assignee to #{number} · enter actor number | login"),
             true,
@@ -1574,59 +2277,60 @@ fn review_action(ctx: Context, key: char, review: Option<&Review>) -> Option<Pro
         ),
         _ => return None,
     };
+    let approval = (key == 'a').then(|| item.clone());
     Some(prompt(ctx.clone(), title, input, move |fields| {
         let client = &ctx.session.client;
-        let review = client.review(&ctx.project, number).map_err(err)?;
-        if key == 'R' {
-            let (thread, state) = fields
-                .split_once('|')
-                .ok_or("Enter thread identifier | resolve or reopen")?;
-            let resolved = match state.trim() {
-                "resolve" => true,
-                "reopen" => false,
-                _ => return Err("Enter resolve or reopen".into()),
-            };
-            return client
-                .mutate_review(
-                    &ctx.project,
-                    ReviewAction::ResolveThread {
-                        number,
-                        thread: thread.trim(),
-                        resolved,
-                    },
-                )
-                .map(Event::Applied)
-                .map_err(err);
-        }
-        if matches!(key, 'a' | 'm')
-            && (review.head_sha != head || review.target_branch != destination)
-        {
-            return Err("Review revision or destination changed; refresh and confirm again".into());
-        }
-        let actor = if matches!(key, '+' | '-') {
-            let (id, login) = fields.split_once('|').ok_or("Enter actor number | login")?;
-            Some(Actor {
-                id: id.trim().parse().map_err(|_| "Invalid actor number")?,
-                login: login.trim().into(),
-            })
-        } else {
-            None
-        };
+        let actor;
         let action = match key {
-            'a' => ReviewAction::Approve { review: &review },
-            'm' => ReviewAction::Merge { review: &review },
+            'a' => ReviewAction::Approve {
+                review: approval.as_ref().unwrap(),
+            },
             'c' => ReviewAction::Comment {
                 number,
                 body: &fields,
             },
-            '+' => ReviewAction::AddAssignee {
-                number,
-                actor: actor.as_ref().unwrap(),
-            },
-            _ => ReviewAction::RemoveAssignee {
-                number,
-                actor: actor.as_ref().unwrap(),
-            },
+            'y' => {
+                let (thread, body) = fields.split_once('|').ok_or("Enter reply ID | message")?;
+                ReviewAction::Reply {
+                    number,
+                    thread: thread.trim(),
+                    body: body.trim(),
+                }
+            }
+            'R' => {
+                let (thread, state) = fields
+                    .split_once('|')
+                    .ok_or("Enter thread identifier | resolve or reopen")?;
+                let resolved = match state.trim() {
+                    "resolve" => true,
+                    "reopen" => false,
+                    _ => return Err("Enter resolve or reopen".into()),
+                };
+                ReviewAction::ResolveThread {
+                    number,
+                    thread: thread.trim(),
+                    resolved,
+                }
+            }
+            '+' | '-' => {
+                let (id, login) = fields.split_once('|').ok_or("Enter actor number | login")?;
+                actor = Actor {
+                    id: id.trim().parse().map_err(|_| "Invalid actor number")?,
+                    login: login.trim().into(),
+                };
+                if key == '+' {
+                    ReviewAction::AddAssignee {
+                        number,
+                        actor: &actor,
+                    }
+                } else {
+                    ReviewAction::RemoveAssignee {
+                        number,
+                        actor: &actor,
+                    }
+                }
+            }
+            _ => unreachable!(),
         };
         client
             .mutate_review(&ctx.project, action)
@@ -1640,14 +2344,20 @@ fn create_review(ctx: Context, branch: &HostedBranch, local: Option<PathBuf>) ->
     prompt(
         ctx.clone(),
         format!(
-            "Open review from {} at {}\nEnter target branch | title | description",
+            "Open review from {} {} at {}\nEnter target branch | title | description",
+            if local.is_some() {
+                "pinned local source"
+            } else {
+                "hosted branch"
+            },
             clean(&source_branch),
-            short(&sha)
+            clean(&sha)
         ),
         true,
         move |fields| {
             if let Some(root) = local {
                 require_matching_checkout(&root, &ctx.project)?;
+                require_local_branch_tip(&root, &format!("refs/heads/{source_branch}"), &sha)?;
             }
             let mut parts = fields.splitn(3, '|').map(str::trim);
             let target_branch = parts
@@ -1684,16 +2394,19 @@ fn publish_branch(ctx: Context, source: &HostedBranch, root: PathBuf) -> Prompt 
         "Push {} → {} at {} without force\nThis does not create a review.",
         clean(&reference),
         clean(&ctx.project.path),
-        short(&sha)
+        clean(&sha)
     );
     prompt(ctx.clone(), title, false, move |_| {
         require_matching_checkout(&root, &ctx.project)?;
-        let current =
-            crate::index::checked(status::git(&root).args(["rev-parse", "--verify", &reference]))
-                .map_err(err)?;
-        if current.strip_suffix(b"\n") != Some(sha.as_bytes()) {
-            return Err("Local branch tip changed; reopen review creation from Branches".into());
+        let current = ctx
+            .session
+            .client
+            .project_by_path(&ctx.project.path)
+            .map_err(err)?;
+        if current.id != ctx.project.id {
+            return Err("Hosted project changed; choose the target project again".into());
         }
+        require_local_branch_tip(&root, &reference, &sha)?;
         let url = clone_url(&ctx.project)?;
         let refspec = format!("{sha}:{reference}");
         crate::index::checked(
@@ -1707,6 +2420,8 @@ fn publish_branch(ctx: Context, source: &HostedBranch, root: PathBuf) -> Prompt 
                     "http.followRedirects=false",
                     "push",
                     "--porcelain",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
                     "--",
                 ])
                 .arg(url.as_str())
@@ -1720,18 +2435,37 @@ fn publish_branch(ctx: Context, source: &HostedBranch, root: PathBuf) -> Prompt 
     })
 }
 
+fn require_local_branch_tip(root: &Path, reference: &str, sha: &str) -> Result<(), String> {
+    let current =
+        crate::index::checked(status::git(root).args(["rev-parse", "--verify", reference]))
+            .map_err(err)?;
+    if current.strip_suffix(b"\n") == Some(sha.as_bytes()) {
+        Ok(())
+    } else {
+        Err("Local branch tip changed; reopen review creation from Branches".into())
+    }
+}
+
 fn settings_action(
     ctx: Context,
     key: char,
     settings: &Settings,
     selected: Option<usize>,
 ) -> Option<Prompt> {
+    let writable = if matches!(key, 'f' | 'g') {
+        settings.permissions.protections
+    } else {
+        settings.permissions.automation
+    };
+    if !writable {
+        return None;
+    }
     let selection = selected
         .and_then(|i| i.checked_sub(settings.protections.len()))
         .and_then(|i| settings.variables.get(i));
     let rule = selected.and_then(|i| settings.protections.get(i));
     let (title, input) = match key {
-        'n' => (
+        'n' if settings.available(SettingsCategory::Variables) => (
             "Create non-secret variable · enter key | value".into(),
             true,
         ),
@@ -1751,11 +2485,15 @@ fn settings_action(
             ),
             false,
         ),
-        'N' if matches!(ctx.session.kind, ProviderKind::GitHub) => (
-            "Create or replace write-only secret · enter key|value (input hidden)".into(),
-            true,
-        ),
-        'N' => (
+        'N' if settings.available(SettingsCategory::Secrets)
+            && ctx.session.kind == ProviderKind::GitHub =>
+        {
+            (
+                "Create or replace write-only secret · enter key|value (input hidden)".into(),
+                true,
+            )
+        }
+        'N' if settings.available(SettingsCategory::Secrets) => (
             "Create masked variable · enter key | value (input hidden)".into(),
             true,
         ),
@@ -1768,7 +2506,7 @@ fn settings_action(
             ),
             false,
         ),
-        'g' if !rule?.inherited => (
+        'g' if ctx.session.kind == ProviderKind::GitHub && !rule?.inherited => (
             format!(
                 "Change required signatures on {}: {} → {}",
                 clean(&rule?.name),
@@ -1893,8 +2631,9 @@ fn prompt(
     run: impl FnOnce(String) -> Result<Event, String> + Send + 'static,
 ) -> Prompt {
     let title = format!(
-        "{} as {}\n{title}",
+        "{} on {} as {}\n{title}",
         clean(&ctx.project.path),
+        clean(&ctx.session.host),
         clean(&ctx.session.actor.login)
     );
     let session = ctx.session.clone();
@@ -1981,29 +2720,52 @@ fn inline_prompt(ctx: Context, review: &Review, file: &HostedFile) -> Option<Pro
     }))
 }
 
-fn require_matching_checkout(root: &Path, project: &Project) -> Result<(), String> {
-    let expected = reqwest::Url::parse(&project.clone_url).map_err(err)?;
+fn checkout_matches(root: &Path, project: &Project) -> Result<bool, String> {
+    if !root.is_dir() || status::root(root).map_err(err)?.as_deref() != Some(root) {
+        return Ok(false);
+    }
+    let expected = clone_url(project)?;
     let remotes = crate::index::checked(status::git(root).args(["remote", "-v"])).map_err(err)?;
     let expected_host = expected.host_str().ok_or("Invalid clone origin")?;
-    let expected_path = expected.path().trim_matches('/').trim_end_matches(".git");
-    let matches = String::from_utf8_lossy(&remotes)
+    fn repo_path(path: &str) -> &str {
+        let path = path.trim_matches('/');
+        path.strip_suffix(".git").unwrap_or(path)
+    }
+    let expected_path = repo_path(expected.path());
+    Ok(std::str::from_utf8(&remotes)
+        .map_err(err)?
         .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .any(|url| {
-            if let Ok(url) = reqwest::Url::parse(url) {
-                url.host_str() == Some(expected_host)
-                    && url.path().trim_matches('/').trim_end_matches(".git") == expected_path
-            } else if let Some((host, path)) = url.split_once(':') {
-                host.rsplit('@').next() == Some(expected_host)
-                    && path.trim_matches('/').trim_end_matches(".git") == expected_path
+        .filter_map(|line| line.split_once('\t')?.1.strip_suffix(" (fetch)"))
+        .any(|remote| {
+            if remote.contains("://") {
+                let Ok(url) = reqwest::Url::parse(remote) else {
+                    return false;
+                };
+                let matching_port = match url.scheme() {
+                    "https" => url.port() == expected.port(),
+                    "ssh" => expected.port().is_none() && url.port().is_none_or(|port| port == 22),
+                    _ => false,
+                };
+                matching_port
+                    && url.host_str() == Some(expected_host)
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && repo_path(url.path()) == expected_path
+            } else if let Some((host, path)) = remote.split_once(':') {
+                expected.port().is_none()
+                    && host.rsplit('@').next() == Some(expected_host)
+                    && repo_path(path) == expected_path
             } else {
                 false
             }
-        });
-    if matches {
+        }))
+}
+
+fn require_matching_checkout(root: &Path, project: &Project) -> Result<(), String> {
+    if checkout_matches(root, project)? {
         Ok(())
     } else {
-        Err("No matching remote in the selected checkout; clone this project first".into())
+        Err("No matching fetch remote in the selected checkout".into())
     }
 }
 
@@ -2011,10 +2773,14 @@ fn worktree_prompt(ctx: Context, review: &Review, root: PathBuf) -> Prompt {
     let number = review.number;
     let head = review.head_sha.clone();
     let title = format!(
-        "Open review #{number} ({}) in a detached worktree · enter a new destination",
-        short(&head)
+        "Open review #{number} at {} in a detached worktree\nEnter a new destination relative to {}",
+        clean(&head),
+        clean(&root.to_string_lossy()),
     );
     prompt(ctx.clone(), title, true, move |path| {
+        if !valid_oid(&head) {
+            return Err("The review head is not a complete commit identity".into());
+        }
         require_matching_checkout(&root, &ctx.project)?;
         let url = clone_url(&ctx.project)?;
         let reference = match ctx.session.kind {
@@ -2022,9 +2788,7 @@ fn worktree_prompt(ctx: Context, review: &Review, root: PathBuf) -> Prompt {
             ProviderKind::GitLab => format!("refs/merge-requests/{number}/head"),
         };
         let dest = root.join(path);
-        if dest.exists() {
-            return Err("Worktree destination already exists".into());
-        }
+        require_new_destination(&dest)?;
         let unique = tempfile::Builder::new()
             .prefix("sindri-review-")
             .tempdir_in(&root)
@@ -2047,6 +2811,7 @@ fn worktree_prompt(ctx: Context, review: &Review, root: PathBuf) -> Prompt {
                     "http.followRedirects=false",
                     "fetch",
                     "--no-tags",
+                    "--no-recurse-submodules",
                     "--no-write-fetch-head",
                     "--",
                 ])
@@ -2075,6 +2840,10 @@ fn worktree_prompt(ctx: Context, review: &Review, root: PathBuf) -> Prompt {
             if fetched_oid != head {
                 delete()?;
                 return Err("Review ref moved; refresh and confirm again".into());
+            }
+            if let Err(error) = require_new_destination(&dest) {
+                delete()?;
+                return Err(error);
             }
             let checkout = crate::index::checked(
                 status::git(&root)
@@ -2106,21 +2875,37 @@ fn clone_url(project: &Project) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-fn clone_prompt(ctx: Context, launch: PathBuf) -> Prompt {
-    let title = format!(
-        "Clone {} · enter a new local directory",
-        clean(&ctx.project.path)
+fn clone_prompt(ctx: Context, launch: PathBuf, review: Option<Review>) -> Prompt {
+    let project = format!(
+        "{} on {}",
+        clean(&ctx.project.path),
+        clean(&ctx.session.host)
     );
+    let base = clean(&launch.to_string_lossy());
+    let title = match &review {
+        Some(review) => format!(
+            "No active checkout matches. Clone {project} for review #{} at {}?\nEnter a new clone directory relative to {base}. Detached worktree confirmation follows separately.",
+            review.number,
+            clean(&review.head_sha),
+        ),
+        None => format!("Clone {project} · enter a new local directory relative to {base}"),
+    };
     Prompt {
         title,
         input: true,
         hidden: false,
         run: Box::new(move |path| {
-            let url = clone_url(&ctx.project)?;
-            let dest = launch.join(Path::new(&path));
-            if dest.exists() {
-                return Err("Clone destination already exists".into());
+            let current = ctx
+                .session
+                .client
+                .project_by_path(&ctx.project.path)
+                .map_err(err)?;
+            if current.id != ctx.project.id {
+                return Err("Hosted project changed; choose the target project again".into());
             }
+            let url = clone_url(&ctx.project)?;
+            let dest = launch.join(path);
+            require_new_destination(&dest)?;
             crate::index::checked(
                 status::git(&launch)
                     .args([
@@ -2131,6 +2916,7 @@ fn clone_prompt(ctx: Context, launch: PathBuf) -> Prompt {
                         "-c",
                         "http.followRedirects=false",
                         "clone",
+                        "--no-recurse-submodules",
                         "--",
                     ])
                     .arg(url.as_str())
@@ -2138,9 +2924,33 @@ fn clone_prompt(ctx: Context, launch: PathBuf) -> Prompt {
                     .env("GIT_TERMINAL_PROMPT", "0"),
             )
             .map_err(err)?;
-            Ok(Event::OpenLocal(dest))
+            if let Some(review) = review {
+                let root = status::root(&dest)
+                    .map_err(err)?
+                    .ok_or("Git did not report the new checkout")?;
+                let worktree = worktree_prompt(ctx, &review, root.clone());
+                Ok(Event::ReviewCheckout(root, worktree))
+            } else {
+                Ok(Event::OpenLocal(dest))
+            }
         }),
     }
+}
+
+fn require_new_destination(path: &Path) -> Result<(), String> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(err(error)),
+        Ok(_) => Err("Destination already exists".into()),
+    }
+}
+
+fn valid_oid(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn full_ref(tags: bool, name: &str) -> String {
+    format!("refs/{}/{name}", if tags { "tags" } else { "heads" })
 }
 
 fn comment_text(comments: Vec<crate::provider::Comment>) -> String {
@@ -2155,7 +2965,14 @@ fn comment_text(comments: Vec<crate::provider::Comment>) -> String {
                 .thread
                 .map(|id| format!(" · thread {id} [{}]", yes_no(comment.resolved)))
                 .unwrap_or_default();
-            format!("{}{}{}\n{}", comment.author, location, thread, comment.body)
+            let reply = comment
+                .reply_target
+                .map(|id| format!(" · reply ID {id}"))
+                .unwrap_or_default();
+            format!(
+                "{}{}{}{}\n{}",
+                comment.author, location, thread, reply, comment.body
+            )
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -2281,6 +3098,15 @@ mod popup_tests {
         let hosted = draw(&mut app);
         assert!(hosted[0].contains("[Commits]") && hosted[0].contains("team/hosted-project"));
         assert!(!hosted.iter().any(|row| row.contains("Fuzzy find")));
+
+        app.key(KeyCode::Esc);
+        let after_escape = draw(&mut app);
+        assert_eq!(after_escape[0], hosted[0]);
+        assert!(
+            !after_escape
+                .iter()
+                .any(|row| row.contains("Open project") || row.contains("Fuzzy find"))
+        );
     }
 
     #[test]

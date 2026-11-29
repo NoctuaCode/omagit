@@ -10,9 +10,13 @@ use std::{
     thread,
 };
 
-use crate::{index::checked, status::{display, git}};
+use crate::{
+    index::checked,
+    status::{display, git},
+};
 
 const PATCH_LIMIT: usize = 512 * 1024;
+const COMMIT_FORMAT: &str = "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Commit {
@@ -30,8 +34,27 @@ pub(crate) struct Branch {
     pub remote: bool,
     pub current: bool,
     pub checked_out: bool,
-    reference: OsString,
-    upstream: Option<OsString>,
+    pub(crate) reference: OsString,
+    pub(crate) upstream: Option<OsString>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Tag {
+    pub(crate) name: OsString,
+    pub(crate) oid: String,
+    pub(crate) reference: OsString,
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum HistorySource {
+    #[default]
+    Head,
+    Ref(String),
+    Path(String),
+    Author(String),
+    Message(String),
+    Oid(String),
+    Reflog,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,10 +76,19 @@ pub(crate) struct ChangedFile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Mode { Absent, Regular, Executable, Other }
+enum Mode {
+    Absent,
+    Regular,
+    Executable,
+    Other,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DiffSide { Commit(Option<usize>), StashTracked, StashUntracked }
+enum DiffSide {
+    Commit(Option<usize>),
+    StashTracked,
+    StashUntracked,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 struct Comparison {
@@ -74,31 +106,194 @@ pub(crate) struct GraphRow {
 }
 
 pub(crate) fn commits(root: &Path, tip: Option<&str>, limit: usize) -> io::Result<Vec<Commit>> {
-    let head;
-    let tip = if let Some(tip) = tip {
-        oid(tip.as_bytes())?;
-        tip
-    } else {
-        let Some(found) = head_oid(root)? else { return Ok(Vec::new()) };
-        head = found;
-        &head
+    let head = if tip.is_none() { head_oid(root)? } else { None };
+    history_page(
+        root,
+        &HistorySource::Head,
+        tip.or(head.as_deref()),
+        0,
+        limit,
+    )
+}
+
+pub(crate) fn history_page(
+    root: &Path,
+    source: &HistorySource,
+    head: Option<&str>,
+    skip: usize,
+    limit: usize,
+) -> io::Result<Vec<Commit>> {
+    let mut command = local_git(root);
+    // https://git-scm.com/docs/git-log#_commit_limiting
+    command.args([
+        "--literal-pathspecs",
+        "log",
+        "--no-patch",
+        "--no-show-signature",
+        "--no-color",
+        "--no-notes",
+        "--no-decorate",
+        "-z",
+    ]);
+    command
+        .arg(format!("--skip={skip}"))
+        .arg(format!("--max-count={limit}"));
+    if matches!(source, HistorySource::Reflog) {
+        if head.is_none() {
+            return Ok(Vec::new());
+        }
+        command.args([
+            "--walk-reflogs",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%gd %gs",
+            "HEAD",
+            "--",
+        ]);
+        return parse_commits(&checked(&mut command)?);
+    }
+    command.args(["--topo-order", COMMIT_FORMAT]);
+    match source {
+        HistorySource::Head => {
+            let Some(tip) = head else {
+                return Ok(Vec::new());
+            };
+            command.arg(oid(tip.as_bytes())?);
+        }
+        HistorySource::Ref(reference) => {
+            command.arg(resolve_commit(root, reference)?);
+        }
+        HistorySource::Path(_) => {
+            command.args(["--full-history", "--all"]);
+        }
+        HistorySource::Author(query) | HistorySource::Message(query) => {
+            let option = if matches!(source, HistorySource::Author(_)) {
+                "--author="
+            } else {
+                "--grep="
+            };
+            command
+                .args(["--all", "--fixed-strings", "--regexp-ignore-case"])
+                .arg(format!("{option}{query}"));
+        }
+        HistorySource::Oid(prefix) => {
+            if skip != 0 {
+                return Ok(Vec::new());
+            }
+            let id = resolve_oid_prefix(root, prefix)?;
+            command.arg(exact_commit(root, &id)?).arg("--max-count=1");
+        }
+        HistorySource::Reflog => unreachable!(),
+    }
+    command.arg("--");
+    if let HistorySource::Path(path) = source {
+        command.arg(path);
+    }
+    parse_commits(&checked(&mut command)?)
+}
+
+fn resolve_oid_prefix(root: &Path, prefix: &str) -> io::Result<String> {
+    if !(4..=64).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(rejected(
+            "Enter at least four hexadecimal digits of a commit ID",
+        ));
+    }
+    let argument = format!("--disambiguate={}", prefix.to_ascii_lowercase());
+    let result = checked(local_git(root).args(["rev-parse", &argument]))?;
+    let mut matches = result
+        .split(|&b| b == b'\n')
+        .filter(|part| !part.is_empty());
+    let Some(first) = matches.next() else {
+        return Err(rejected("No matching object ID"));
     };
-    // NUL-separated tformat records, full IDs and topological parent order:
-    // https://git-scm.com/docs/pretty-formats#_pretty_formats
-    let bytes = checked(local_git(root).args([
-        "log", "--topo-order", "--no-show-signature", "--no-color", "--no-notes", "--no-decorate", "-z",
-        "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s", "-n",
-    ]).arg(limit.to_string()).args([tip, "--"]))?;
-    parse_commits(&bytes)
+    if matches.next().is_some() {
+        return Err(rejected("Object ID prefix is ambiguous"));
+    }
+    Ok(oid(first)?.into())
+}
+
+fn resolve_commit(root: &Path, reference: &str) -> io::Result<String> {
+    if reference.is_empty() || reference.bytes().any(|b| b.is_ascii_control()) {
+        return Err(rejected("Enter a Git ref or commit ID"));
+    }
+    let output = checked(local_git(root).args([
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{reference}^{{commit}}"),
+    ]))?;
+    Ok(output_oid(&output)?.into())
+}
+
+pub(crate) fn compare(root: &Path, before: &str, after: &str) -> io::Result<String> {
+    let before = resolve_commit(root, before)?;
+    let after = resolve_commit(root, after)?;
+    let mut command = local_git(root);
+    command.args([
+        "diff",
+        "--patch",
+        "--no-color",
+        "--no-color-moved",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--submodule=short",
+        "--ignore-submodules=none",
+        "--find-renames=50%",
+        "-l1000",
+    ]);
+    command.args([before.as_str(), after.as_str(), "--"]);
+    let patch = bounded_patch(command)?;
+    let mut text = format!("From: {before}\nTo: {after}\n\n");
+    if patch.is_empty() {
+        text.push_str("No tree changes");
+    } else {
+        text.push_str(&String::from_utf8_lossy(&patch));
+    }
+    Ok(text)
+}
+
+pub(crate) fn compare_series(
+    root: &Path,
+    old: (&str, &str),
+    new: (&str, &str),
+) -> io::Result<String> {
+    let range = |(base, tip)| -> io::Result<String> {
+        Ok(format!(
+            "{}..{}",
+            resolve_commit(root, base)?,
+            resolve_commit(root, tip)?
+        ))
+    };
+    let old = range(old)?;
+    let new = range(new)?;
+    let mut command = local_git(root);
+    command.args([
+        "range-diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-notes",
+        old.as_str(),
+        new.as_str(),
+        "--",
+    ]);
+    let patch = bounded_patch(command)?;
+    let mut text = format!("Old: {old}\nNew: {new}\n\n");
+    text.push_str(&String::from_utf8_lossy(&patch));
+    Ok(text)
 }
 
 fn parse_commits(bytes: &[u8]) -> io::Result<Vec<Commit>> {
     parse_records(bytes, |[id, parents, author, date, subject]| {
         Ok(Commit {
             oid: oid(id)?.into(),
-            parents: parents.split(|&b| b == b' ').filter(|p| !p.is_empty())
-                .map(|p| oid(p).map(str::to_owned)).collect::<io::Result<_>>()?,
-            author: display(author), date: display(date), subject: display(subject),
+            parents: parents
+                .split(|&b| b == b' ')
+                .filter(|p| !p.is_empty())
+                .map(|p| oid(p).map(str::to_owned))
+                .collect::<io::Result<_>>()?,
+            author: display(author),
+            date: display(date),
+            subject: display(subject),
         })
     })
 }
@@ -116,7 +311,9 @@ pub(crate) fn branches(root: &Path) -> io::Result<Vec<Branch>> {
     while !rest.is_empty() {
         let [reference, id, head, symbolic, worktree, upstream] = fields(&mut rest)?;
         rest = rest.strip_prefix(b"\n").ok_or_else(invalid)?;
-        if !symbolic.is_empty() { continue; } // e.g. origin/HEAD is only an alias.
+        if !symbolic.is_empty() {
+            continue;
+        } // e.g. origin/HEAD is only an alias.
         let (short, remote) = if let Some(name) = reference.strip_prefix(b"refs/heads/") {
             (name, false)
         } else if let Some(name) = reference.strip_prefix(b"refs/remotes/") {
@@ -124,12 +321,48 @@ pub(crate) fn branches(root: &Path) -> io::Result<Vec<Branch>> {
         } else {
             return Err(invalid());
         };
-        if short.is_empty() || !matches!(head, b"*" | b" ") { return Err(invalid()); }
+        if short.is_empty() || !matches!(head, b"*" | b" ") {
+            return Err(invalid());
+        }
         let current = head == b"*";
         let upstream = (!upstream.is_empty()).then(|| OsStr::from_bytes(upstream).to_owned());
         output.push(Branch {
-            name: OsStr::from_bytes(short).to_owned(), oid: oid(id)?.into(), remote, current,
-            checked_out: current || !worktree.is_empty(), reference: OsStr::from_bytes(reference).to_owned(), upstream,
+            name: OsStr::from_bytes(short).to_owned(),
+            oid: oid(id)?.into(),
+            remote,
+            current,
+            checked_out: current || !worktree.is_empty(),
+            reference: OsStr::from_bytes(reference).to_owned(),
+            upstream,
+        });
+    }
+    Ok(output)
+}
+
+pub(crate) fn tags(root: &Path) -> io::Result<Vec<Tag>> {
+    let bytes = checked(local_git(root).args([
+        "for-each-ref",
+        "--sort=refname",
+        "--no-color",
+        "--format=%(refname)%00%(objectname)%00%(symref)%00",
+        "refs/tags/",
+    ]))?;
+    let mut output = Vec::new();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let [reference, id, symbolic] = fields(&mut rest)?;
+        rest = rest.strip_prefix(b"\n").ok_or_else(invalid)?;
+        if !symbolic.is_empty() {
+            continue;
+        }
+        let name = reference.strip_prefix(b"refs/tags/").ok_or_else(invalid)?;
+        if name.is_empty() {
+            return Err(invalid());
+        }
+        output.push(Tag {
+            name: OsStr::from_bytes(name).to_owned(),
+            oid: oid(id)?.into(),
+            reference: OsStr::from_bytes(reference).to_owned(),
         });
     }
     Ok(output)
@@ -139,49 +372,94 @@ pub(crate) fn branches(root: &Path) -> io::Result<Vec<Branch>> {
 /// Other lanes continue by matching the same object ID before and after the row.
 pub(crate) fn graph(commits: &[Commit]) -> Vec<GraphRow> {
     let mut lanes: Vec<&str> = Vec::new();
-    commits.iter().map(|commit| {
-        let lane = lanes.iter().position(|&pending| pending == commit.oid).unwrap_or_else(|| {
-            lanes.push(&commit.oid);
-            lanes.len() - 1
-        });
-        let before = lanes.iter().map(|&id| id.to_owned()).collect();
-        lanes.remove(lane);
-        let mut next = lane;
-        for parent in &commit.parents {
-            if !lanes.contains(&parent.as_str()) {
-                lanes.insert(next, parent);
-                next += 1;
+    commits
+        .iter()
+        .map(|commit| {
+            let lane = lanes
+                .iter()
+                .position(|&pending| pending == commit.oid)
+                .unwrap_or_else(|| {
+                    lanes.push(&commit.oid);
+                    lanes.len() - 1
+                });
+            let before = lanes.iter().map(|&id| id.to_owned()).collect();
+            lanes.remove(lane);
+            let mut next = lane;
+            for parent in &commit.parents {
+                if !lanes.contains(&parent.as_str()) {
+                    lanes.insert(next, parent);
+                    next += 1;
+                }
             }
-        }
-        let after = lanes.iter().map(|&id| id.to_owned()).collect();
-        GraphRow { lane, before, after }
-    }).collect()
+            let after = lanes.iter().map(|&id| id.to_owned()).collect();
+            GraphRow {
+                lane,
+                before,
+                after,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn stashes(root: &Path) -> io::Result<Vec<Stash>> {
     let bytes = checked(local_git(root).args([
-        "stash", "list", "--no-show-signature", "--no-color", "--no-notes", "--no-decorate", "-z",
+        "stash",
+        "list",
+        "--no-show-signature",
+        "--no-color",
+        "--no-notes",
+        "--no-decorate",
+        "-z",
         "--pretty=tformat:%H%x00%gd%x00%cI%x00%gs",
     ]))?;
     parse_records(&bytes, |[id, selector, date, subject]| {
-        Ok(Stash { oid: oid(id)?.into(), selector: display(selector), subject: display(subject), date: display(date) })
+        Ok(Stash {
+            oid: oid(id)?.into(),
+            selector: display(selector),
+            subject: display(subject),
+            date: display(date),
+        })
     })
 }
 
-pub(crate) fn commit_files(root: &Path, id: &str, parent: Option<usize>) -> io::Result<Vec<ChangedFile>> {
+pub(crate) fn commit_files(
+    root: &Path,
+    id: &str,
+    parent: Option<usize>,
+) -> io::Result<Vec<ChangedFile>> {
     let parents = commit_parents(root, id)?;
     let base = if parents.is_empty() && parent.is_none() {
         None
     } else {
         let number = parent.unwrap_or(1);
-        Some(number.checked_sub(1).and_then(|i| parents.into_iter().nth(i)).ok_or_else(|| rejected("No such comparison parent"))?)
+        Some(
+            number
+                .checked_sub(1)
+                .and_then(|i| parents.into_iter().nth(i))
+                .ok_or_else(|| rejected("No such comparison parent"))?,
+        )
     };
-    changed_files(root, Comparison { source: id.into(), base, tip: None, side: DiffSide::Commit(parent) })
+    changed_files(
+        root,
+        Comparison {
+            source: id.into(),
+            base,
+            tip: None,
+            side: DiffSide::Commit(parent),
+        },
+    )
 }
 
-pub(crate) fn commit_diff(root: &Path, id: &str, parent: Option<usize>, file: &ChangedFile) -> io::Result<Vec<u8>> {
+pub(crate) fn commit_diff(
+    root: &Path,
+    id: &str,
+    parent: Option<usize>,
+    file: &ChangedFile,
+) -> io::Result<Vec<u8>> {
     if file.comparison.source != id || file.comparison.side != DiffSide::Commit(parent) {
-        return Err(rejected("Selected file belongs to a different commit or comparison parent"));
+        return Err(rejected(
+            "Selected file belongs to a different commit or comparison parent",
+        ));
     }
     file_diff(root, file)
 }
@@ -195,20 +473,39 @@ pub(crate) fn stash_files(root: &Path, stash: &Stash) -> io::Result<Vec<ChangedF
     let base = parents.remove(0);
     // A stash records HEAD as parent 1 and, when requested, untracked files as parent 3.
     // https://git-scm.com/docs/git-stash#_discussion
-    let mut files = changed_files(root, Comparison {
-        source: stash.oid.clone(), base: Some(base), tip: None, side: DiffSide::StashTracked,
-    })?;
+    let mut files = changed_files(
+        root,
+        Comparison {
+            source: stash.oid.clone(),
+            base: Some(base),
+            tip: None,
+            side: DiffSide::StashTracked,
+        },
+    )?;
     if let Some(tip) = untracked {
-        if !commit_parents(root, &tip)?.is_empty() { return Err(invalid()); }
-        files.extend(changed_files(root, Comparison {
-            source: stash.oid.clone(), base: None, tip: Some(tip), side: DiffSide::StashUntracked,
-        })?);
+        if !commit_parents(root, &tip)?.is_empty() {
+            return Err(invalid());
+        }
+        files.extend(changed_files(
+            root,
+            Comparison {
+                source: stash.oid.clone(),
+                base: None,
+                tip: Some(tip),
+                side: DiffSide::StashUntracked,
+            },
+        )?);
     }
     Ok(files)
 }
 
 pub(crate) fn stash_diff(root: &Path, stash: &Stash, file: &ChangedFile) -> io::Result<Vec<u8>> {
-    if file.comparison.source != stash.oid || !matches!(file.comparison.side, DiffSide::StashTracked | DiffSide::StashUntracked) {
+    if file.comparison.source != stash.oid
+        || !matches!(
+            file.comparison.side,
+            DiffSide::StashTracked | DiffSide::StashUntracked
+        )
+    {
         return Err(rejected("Selected file belongs to a different stash"));
     }
     file_diff(root, file)
@@ -222,8 +519,14 @@ pub(crate) fn checkout_commit(root: &Path, id: &str) -> io::Result<()> {
 
 pub(crate) fn checkout_branch(root: &Path, branch: &Branch) -> io::Result<()> {
     let fresh = current_branch_record(root, branch)?;
-    if fresh.remote { return Err(rejected("Create a local tracking branch to check out this ref")); }
-    if fresh.checked_out && !fresh.current { return Err(rejected("Branch is in use by another worktree")); }
+    if fresh.remote {
+        return Err(rejected(
+            "Create a local tracking branch to check out this ref",
+        ));
+    }
+    if fresh.checked_out && !fresh.current {
+        return Err(rejected("Branch is in use by another worktree"));
+    }
     check_branch_name(root, &fresh.name)?;
     checked(checkout(root).arg(&fresh.name).arg("--"))?;
     Ok(())
@@ -238,9 +541,15 @@ pub(crate) fn create_branch(root: &Path, name: &str, id: &str) -> io::Result<()>
 
 pub(crate) fn create_tracking_branch(root: &Path, name: &str, branch: &Branch) -> io::Result<()> {
     let fresh = current_branch_record(root, branch)?;
-    if !fresh.remote { return Err(rejected("Select a remote-tracking ref")); }
+    if !fresh.remote {
+        return Err(rejected("Select a remote-tracking ref"));
+    }
     check_branch_name(root, OsStr::new(name))?;
-    checked(local_git(root).args(["branch", "--track", "--", name]).arg(&fresh.reference))?;
+    checked(
+        local_git(root)
+            .args(["branch", "--track", "--", name])
+            .arg(&fresh.reference),
+    )?;
     Ok(())
 }
 
@@ -252,17 +561,32 @@ pub(crate) fn create_tag(root: &Path, name: &str, id: &str) -> io::Result<()> {
 
 pub(crate) fn delete_branch(root: &Path, branch: &Branch) -> io::Result<()> {
     let fresh = current_branch_record(root, branch)?;
-    if fresh.remote { return Err(rejected("Remote-tracking refs cannot be deleted here")); }
-    if fresh.checked_out { return Err(rejected("Branch is in use by a worktree")); }
+    if fresh.remote {
+        return Err(rejected("Remote-tracking refs cannot be deleted here"));
+    }
+    if fresh.checked_out {
+        return Err(rejected("Branch is in use by a worktree"));
+    }
     let witness = fresh.upstream.as_deref().unwrap_or(OsStr::new("HEAD"));
-    if witness == fresh.reference.as_os_str() { return Err(rejected("Branch is configured as its own upstream")); }
-    let base = output_oid(&checked(local_git(root).args(["rev-parse", "--verify", "--end-of-options"]).arg(witness))?)?.to_owned();
+    if witness == fresh.reference.as_os_str() {
+        return Err(rejected("Branch is configured as its own upstream"));
+    }
+    let base = output_oid(&checked(
+        local_git(root)
+            .args(["rev-parse", "--verify", "--end-of-options"])
+            .arg(witness),
+    )?)?
+    .to_owned();
     let mut ancestor = local_git(root);
     ancestor.args(["merge-base", "--is-ancestor", &fresh.oid, &base]);
     let outcome = ancestor.output()?;
     match outcome.status.code() {
         Some(0) => {}
-        Some(1) => return Err(rejected("Branch is not fully merged into its upstream (or HEAD without an upstream)")),
+        Some(1) => {
+            return Err(rejected(
+                "Branch is not fully merged into its upstream (or HEAD without an upstream)",
+            ));
+        }
         _ => return Err(git_failure(&outcome.stderr)),
     }
     guard_worktree_use(root, &fresh.reference)?;
@@ -293,15 +617,21 @@ fn guard_worktree_use(root: &Path, reference: &OsStr) -> io::Result<()> {
             bare = true;
         } else if field.strip_prefix(b"branch ") == Some(reference.as_bytes()) {
             return Err(rejected("Branch is in use by a worktree"));
-        } else if field.is_empty() && let Some(worktree) = worktree.take() {
+        } else if field.is_empty()
+            && let Some(worktree) = worktree.take()
+        {
             if !bare {
                 // A rebase or bisect can hold a branch while HEAD is detached.
                 // Conservatively don't delete anything until those operations finish.
                 let dir = checked(local_git(worktree).args(["rev-parse", "--absolute-git-dir"]))?;
-                let dir = Path::new(OsStr::from_bytes(dir.strip_suffix(b"\n").ok_or_else(invalid)?));
+                let dir = Path::new(OsStr::from_bytes(
+                    dir.strip_suffix(b"\n").ok_or_else(invalid)?,
+                ));
                 for state in ["rebase-merge", "rebase-apply", "BISECT_START"] {
                     match fs::symlink_metadata(dir.join(state)) {
-                        Ok(_) => return Err(rejected("A worktree has a rebase or bisect in progress")),
+                        Ok(_) => {
+                            return Err(rejected("A worktree has a rebase or bisect in progress"));
+                        }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e),
                     }
@@ -315,48 +645,114 @@ fn guard_worktree_use(root: &Path, reference: &OsStr) -> io::Result<()> {
 
 pub(crate) fn cherry_pick(root: &Path, ids: &[&str], mainline: Option<usize>) -> io::Result<()> {
     if ids.is_empty() || mainline.is_some() && ids.len() != 1 {
-        return Err(rejected("Mainline selection is supported for one merge commit at a time"));
+        return Err(rejected(
+            "Mainline selection is supported for one merge commit at a time",
+        ));
     }
     checked(local_git(root).args(["symbolic-ref", "--quiet", "HEAD"]))
         .map_err(|_| rejected("Check out a local branch before cherry-picking"))?;
     let mut seen = HashSet::with_capacity(ids.len());
     for &id in ids {
-        if !seen.insert(id) { return Err(rejected("A commit was selected more than once")); }
+        if !seen.insert(id) {
+            return Err(rejected("A commit was selected more than once"));
+        }
         let parents = commit_parents(root, id)?;
         match (parents.len(), mainline) {
             (0..=1, None) => {}
             (2.., Some(n)) if n > 0 && n <= parents.len() => {}
             (2.., None) => return Err(rejected("Select a mainline parent for the merge commit")),
-            _ => return Err(rejected("No such mainline parent for the selected merge commit")),
+            _ => {
+                return Err(rejected(
+                    "No such mainline parent for the selected merge commit",
+                ));
+            }
         }
     }
     let mut command = local_git(root);
     // Git's cherry-pick sequencer walks the explicit IDs in input order.
     command.args(["-c", "rerere.enabled=false", "cherry-pick", "--no-edit"]);
-    if let Some(n) = mainline { command.arg("--mainline").arg(n.to_string()); }
+    if let Some(n) = mainline {
+        command.arg("--mainline").arg(n.to_string());
+    }
     checked(command.args(ids).arg("--"))?;
     Ok(())
 }
 
+pub(crate) fn revert(
+    root: &Path,
+    branch: &str,
+    head: &str,
+    id: &str,
+    mainline: Option<(usize, &str)>,
+) -> io::Result<()> {
+    let parents = commit_parents(root, id)?;
+    match (parents.len(), mainline) {
+        (0..=1, None) => {}
+        (2.., Some((number, parent)))
+            if number > 0 && parents.get(number - 1).is_some_and(|id| id == parent) => {}
+        (2.., None) => return Err(rejected("Select a mainline parent for the merge commit")),
+        _ => {
+            return Err(rejected(
+                "Selected mainline parent has changed; refresh and reselect it",
+            ));
+        }
+    }
+    if crate::operation::Operation::read(root)?.is_some() {
+        return Err(rejected(
+            "Finish or abort the active operation before reverting",
+        ));
+    }
+    let reference = checked(local_git(root).args(["symbolic-ref", "--quiet", "HEAD"]))
+        .map_err(|_| rejected("Check out a local branch before reverting"))?;
+    if reference.strip_suffix(b"\n") != Some(format!("refs/heads/{branch}").as_bytes())
+        || head_oid(root)?.as_deref() != Some(head)
+    {
+        return Err(rejected(
+            "Checked-out branch or its tip changed; refresh before reverting",
+        ));
+    }
+    let mut command = local_git(root);
+    command.args(["-c", "rerere.enabled=false", "revert", "--no-edit"]);
+    if let Some((number, _)) = mainline {
+        command.arg("--mainline").arg(number.to_string());
+    }
+    checked(command.args([id, "--"]))?;
+    Ok(())
+}
+
 pub(crate) fn apply_commit_file(
-    root: &Path, id: &str, parent: Option<usize>, file: &ChangedFile, shown: &[u8], hunk: Option<usize>,
+    root: &Path,
+    id: &str,
+    parent: Option<usize>,
+    file: &ChangedFile,
+    shown: &[u8],
+    hunk: Option<usize>,
 ) -> io::Result<()> {
     if matches!(file.old_mode, Mode::Other) || matches!(file.new_mode, Mode::Other) {
-        return Err(rejected("Partial application does not support symlinks or submodules"));
+        return Err(rejected(
+            "Partial application does not support symlinks or submodules",
+        ));
     }
     let fresh = commit_diff(root, id, parent, file)?;
     if fresh.is_empty() || fresh != shown {
-        return Err(rejected("Commit patch changed; refresh and reselect it before applying"));
+        return Err(rejected(
+            "Commit patch changed; refresh and reselect it before applying",
+        ));
     }
     let selected;
     let patch = if let Some(hunk) = hunk {
         if file.status != 'M' || file.old_mode != file.new_mode {
-            return Err(rejected("Select a text hunk in a modified regular file with unchanged mode"));
+            return Err(rejected(
+                "Select a text hunk in a modified regular file with unchanged mode",
+            ));
         }
         selected = single_hunk(&fresh, hunk)?;
         selected.as_slice()
     } else {
-        if fresh.split(|&b| b == b'\n').any(|line| line.starts_with(b"Binary files ") || line == b"GIT binary patch") {
+        if fresh
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"Binary files ") || line == b"GIT binary patch")
+        {
             return Err(rejected("Binary patches cannot be applied partially"));
         }
         &fresh
@@ -364,18 +760,29 @@ pub(crate) fn apply_commit_file(
     // No --index, --3way, --reject or --unsafe-paths: this is worktree-only.
     // Git rejects the entire patch when its hunks do not apply.
     // https://git-scm.com/docs/git-apply#Documentation/git-apply.txt---reject
-    command_input(local_git(root).args([
-        "-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "-",
-    ]), patch)?;
+    command_input(
+        local_git(root).args([
+            "-c",
+            "apply.ignoreWhitespace=no",
+            "apply",
+            "--whitespace=nowarn",
+            "-",
+        ]),
+        patch,
+    )?;
     Ok(())
 }
 
 pub(crate) fn create_stash(root: &Path, message: &str) -> io::Result<()> {
     let mut command = local_git(root);
     command.args(["stash", "push", "--include-untracked"]);
-    if !message.is_empty() { command.args(["--message", message]); }
+    if !message.is_empty() {
+        command.args(["--message", message]);
+    }
     let output = checked(command.arg("--"))?;
-    if output.starts_with(b"No local changes to save") { return Err(rejected("No local changes to stash")); }
+    if output.starts_with(b"No local changes to save") {
+        return Err(rejected("No local changes to stash"));
+    }
     Ok(())
 }
 
@@ -384,24 +791,37 @@ pub(crate) fn create_stash(root: &Path, message: &str) -> io::Result<()> {
 /// https://git-scm.com/docs/git-stash#_commands
 pub(crate) fn apply_stash(root: &Path, stash: &Stash) -> io::Result<()> {
     let id = exact_commit(root, &stash.oid)?;
-    checked(local_git(root).args(["stash", "apply", "--index", "--"]).arg(format!("{id}^{{commit}}")))?;
+    checked(
+        local_git(root)
+            .args(["stash", "apply", "--index", "--"])
+            .arg(format!("{id}^{{commit}}")),
+    )?;
     Ok(())
 }
 
 fn local_git(root: &Path) -> Command {
     let mut command = git(root);
-    command.arg("--no-replace-objects").env("GIT_NO_LAZY_FETCH", "1");
+    command
+        .arg("--no-replace-objects")
+        .env("GIT_NO_LAZY_FETCH", "1");
     command
 }
 
 fn checkout(root: &Path) -> Command {
     let mut command = local_git(root);
-    command.args(["checkout", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules"]);
+    command.args([
+        "checkout",
+        "--no-guess",
+        "--no-overwrite-ignore",
+        "--no-recurse-submodules",
+    ]);
     command
 }
 
 fn current_branch_record(root: &Path, branch: &Branch) -> io::Result<Branch> {
-    branches(root)?.into_iter().find(|fresh| fresh.reference == branch.reference && fresh.oid == branch.oid)
+    branches(root)?
+        .into_iter()
+        .find(|fresh| fresh.reference == branch.reference && fresh.oid == branch.oid)
         .ok_or_else(|| rejected("Branch changed; refresh and reselect it"))
 }
 
@@ -409,12 +829,24 @@ fn check_branch_name(root: &Path, name: &OsStr) -> io::Result<()> {
     if name.as_bytes().starts_with(b"-") || name.as_bytes().windows(2).any(|pair| pair == b"@{") {
         return Err(rejected("Enter a literal branch name"));
     }
-    checked(local_git(root).args(["check-ref-format", "--branch"]).arg(name))?;
+    checked(
+        local_git(root)
+            .args(["check-ref-format", "--branch"])
+            .arg(name),
+    )?;
     Ok(())
 }
 
-fn head_oid(root: &Path) -> io::Result<Option<String>> {
-    let output = local_git(root).args(["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD"]).output()?;
+pub(crate) fn head_oid(root: &Path) -> io::Result<Option<String>> {
+    let output = local_git(root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD",
+        ])
+        .output()?;
     match output.status.code() {
         Some(0) => Ok(Some(output_oid(&output.stdout)?.into())),
         Some(1) if output.stderr.is_empty() => {
@@ -428,9 +860,14 @@ fn head_oid(root: &Path) -> io::Result<Option<String>> {
 
 fn exact_commit<'a>(root: &Path, id: &'a str) -> io::Result<&'a str> {
     oid(id.as_bytes())?;
-    let output = checked(local_git(root).args(["rev-parse", "--verify", "--end-of-options"])
-        .arg(format!("{id}^{{commit}}")))?;
-    if output_oid(&output)? != id { return Err(rejected("Selected ID does not identify a commit object")); }
+    let output = checked(
+        local_git(root)
+            .args(["rev-parse", "--verify", "--end-of-options"])
+            .arg(format!("{id}^{{commit}}")),
+    )?;
+    if output_oid(&output)? != id {
+        return Err(rejected("Selected ID does not identify a commit object"));
+    }
     Ok(id)
 }
 
@@ -439,9 +876,12 @@ fn commit_parents(root: &Path, id: &str) -> io::Result<Vec<String>> {
     // Read the real parent headers instead of walking history: shallow boundaries
     // and ancestry simplification must not turn a missing parent into an empty tree.
     let bytes = checked(local_git(root).args(["cat-file", "commit", id]))?;
-    bytes.split(|&b| b == b'\n').take_while(|line| !line.is_empty())
+    bytes
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| line.strip_prefix(b"parent "))
-        .map(|value| oid(value).map(str::to_owned)).collect()
+        .map(|value| oid(value).map(str::to_owned))
+        .collect()
 }
 
 fn changed_files(root: &Path, comparison: Comparison) -> io::Result<Vec<ChangedFile>> {
@@ -452,8 +892,12 @@ fn changed_files(root: &Path, comparison: Comparison) -> io::Result<Vec<ChangedF
     while !rest.is_empty() {
         let raw = file_record(&mut rest)?;
         output.push(ChangedFile {
-            path: raw.path.to_owned(), original: raw.original.map(Path::to_owned), status: raw.status,
-            old_mode: raw.old_mode, new_mode: raw.new_mode, comparison: Arc::clone(&comparison),
+            path: raw.path.to_owned(),
+            original: raw.original.map(Path::to_owned),
+            status: raw.status,
+            old_mode: raw.old_mode,
+            new_mode: raw.new_mode,
+            comparison: Arc::clone(&comparison),
         });
     }
     Ok(output)
@@ -462,22 +906,52 @@ fn changed_files(root: &Path, comparison: Comparison) -> io::Result<Vec<ChangedF
 fn tree_diff(root: &Path, comparison: &Comparison, file: Option<&ChangedFile>) -> Command {
     let mut command = local_git(root);
     command.args([
-        "--literal-pathspecs", "-c", "diff.mnemonicPrefix=false", "diff-tree", "--raw", "-z", "-r", "--no-commit-id", "--no-abbrev",
-        "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=none",
-        "--find-renames=50%", "-l1000",
+        "--literal-pathspecs",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff-tree",
+        "--raw",
+        "-z",
+        "-r",
+        "--no-commit-id",
+        "--no-abbrev",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--submodule=short",
+        "--ignore-submodules=none",
+        "--find-renames=50%",
+        "-l1000",
     ]);
     if file.is_some() {
         command.args([
-            "--patch", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers", "--no-indent-heuristic",
-            "--unified=3", "--inter-hunk-context=0", "--output-indicator-old=-", "--output-indicator-new=+", "--output-indicator-context= ",
+            "--patch",
+            "--full-index",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
+            "--unified=3",
+            "--inter-hunk-context=0",
+            "--output-indicator-old=-",
+            "--output-indicator-new=+",
+            "--output-indicator-context= ",
         ]);
     }
-    if let Some(base) = &comparison.base { command.arg(base); }
-    else { command.arg("--root"); }
-    command.arg(comparison.tip.as_deref().unwrap_or(&comparison.source)).arg("--");
+    if let Some(base) = &comparison.base {
+        command.arg(base);
+    } else {
+        command.arg("--root");
+    }
+    command
+        .arg(comparison.tip.as_deref().unwrap_or(&comparison.source))
+        .arg("--");
     if let Some(file) = file {
         command.arg(&file.path);
-        if let Some(original) = &file.original { command.arg(original); }
+        if let Some(original) = &file.original {
+            command.arg(original);
+        }
     }
     command
 }
@@ -491,8 +965,11 @@ fn file_diff(root: &Path, file: &ChangedFile) -> io::Result<Vec<u8>> {
         let raw = file_record(&mut rest)?;
         // With no external diff driver, type changes emit a deletion and an addition.
         let sections = if raw.status == 'T' { 2 } else { 1 };
-        if raw.path == file.path.as_path() && raw.original == file.original.as_deref() && raw.status == file.status
-            && raw.old_mode == file.old_mode && raw.new_mode == file.new_mode
+        if raw.path == file.path.as_path()
+            && raw.original == file.original.as_deref()
+            && raw.status == file.status
+            && raw.old_mode == file.old_mode
+            && raw.new_mode == file.new_mode
         {
             selected = Some(count..count + sections);
         }
@@ -503,23 +980,38 @@ fn file_diff(root: &Path, file: &ChangedFile) -> io::Result<Vec<u8>> {
     // Git flushes raw records and patches in the same diff queue order.
     // https://github.com/git/git/blob/v2.49.1/diff.c#L6755-L6816
     let patch = rest.trim_ascii_start();
-    let patch = patch.strip_prefix(b"\0").unwrap_or(patch).trim_ascii_start();
-    let selected = selected.ok_or_else(|| rejected("Git could not produce the selected file's patch"))?;
-    if !patch.starts_with(b"diff --git ") { return Err(invalid()); }
-    let headers = patch.split_inclusive(|&b| b == b'\n').scan(0, |offset, line| {
-        let from = *offset;
-        *offset += line.len();
-        Some((from, line))
-    }).filter_map(|(offset, line)| line.starts_with(b"diff --git ").then_some(offset));
+    let patch = patch
+        .strip_prefix(b"\0")
+        .unwrap_or(patch)
+        .trim_ascii_start();
+    let selected =
+        selected.ok_or_else(|| rejected("Git could not produce the selected file's patch"))?;
+    if !patch.starts_with(b"diff --git ") {
+        return Err(invalid());
+    }
+    let headers = patch
+        .split_inclusive(|&b| b == b'\n')
+        .scan(0, |offset, line| {
+            let from = *offset;
+            *offset += line.len();
+            Some((from, line))
+        })
+        .filter_map(|(offset, line)| line.starts_with(b"diff --git ").then_some(offset));
     let mut start = None;
     let mut end = patch.len();
     let mut actual = 0;
     for (index, offset) in headers.enumerate() {
-        if index == selected.start { start = Some(offset); }
-        if index == selected.end { end = offset; }
+        if index == selected.start {
+            start = Some(offset);
+        }
+        if index == selected.end {
+            end = offset;
+        }
         actual += 1;
     }
-    if count != actual { return Err(invalid()); }
+    if count != actual {
+        return Err(invalid());
+    }
     let start = start.ok_or_else(invalid)?;
     let prefix = bytes.len() - patch.len();
     bytes.copy_within((prefix + start)..(prefix + end), 0);
@@ -528,14 +1020,30 @@ fn file_diff(root: &Path, file: &ChangedFile) -> io::Result<Vec<u8>> {
 }
 
 fn bounded_patch(mut command: Command) -> io::Result<Vec<u8>> {
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
     let mut bytes = Vec::new();
-    let read = child.stdout.take().expect("piped Git stdout").take((PATCH_LIMIT + 1) as u64).read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() > PATCH_LIMIT { let _ = child.kill(); }
+    let read = child
+        .stdout
+        .take()
+        .expect("piped Git stdout")
+        .take((PATCH_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() > PATCH_LIMIT {
+        let _ = child.kill();
+    }
     let status = child.wait()?;
     read?;
-    if bytes.len() > PATCH_LIMIT { return Err(rejected("Patch truncated: exceeds the 512 KiB preview limit")); }
-    if !status.success() { return Err(rejected(format!("Git patch unavailable ({status})"))); }
+    if bytes.len() > PATCH_LIMIT {
+        return Err(rejected(
+            "Patch truncated: exceeds the 512 KiB preview limit",
+        ));
+    }
+    if !status.success() {
+        return Err(rejected(format!("Git patch unavailable ({status})")));
+    }
     Ok(bytes)
 }
 
@@ -549,30 +1057,49 @@ struct FileRecord<'a> {
 
 fn file_record<'a>(rest: &mut &'a [u8]) -> io::Result<FileRecord<'a>> {
     let [metadata, first] = fields(rest)?;
-    let mut parts = metadata.strip_prefix(b":").ok_or_else(invalid)?.split(|&b| b == b' ');
+    let mut parts = metadata
+        .strip_prefix(b":")
+        .ok_or_else(invalid)?
+        .split(|&b| b == b' ');
     let old_mode = mode(parts.next().ok_or_else(invalid)?)?;
     let new_mode = mode(parts.next().ok_or_else(invalid)?)?;
     oid(parts.next().ok_or_else(invalid)?)?;
     oid(parts.next().ok_or_else(invalid)?)?;
     let tag = *parts.next().and_then(|p| p.first()).ok_or_else(invalid)?;
-    if parts.next().is_some() { return Err(invalid()); }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
     let (path, original) = match tag {
-        b'R' | b'C' => { let [next] = fields(rest)?; (path(next)?, Some(path(first)?)) }
+        b'R' | b'C' => {
+            let [next] = fields(rest)?;
+            (path(next)?, Some(path(first)?))
+        }
         b'A' | b'D' | b'M' | b'T' => (path(first)?, None),
         _ => return Err(invalid()),
     };
-    Ok(FileRecord { path, original, status: char::from(tag), old_mode, new_mode })
+    Ok(FileRecord {
+        path,
+        original,
+        status: char::from(tag),
+        old_mode,
+        new_mode,
+    })
 }
 
 fn mode(bytes: &[u8]) -> io::Result<Mode> {
     match bytes {
-        b"000000" => Ok(Mode::Absent), b"100644" => Ok(Mode::Regular), b"100755" => Ok(Mode::Executable),
-        b"120000" | b"160000" => Ok(Mode::Other), _ => Err(invalid()),
+        b"000000" => Ok(Mode::Absent),
+        b"100644" => Ok(Mode::Regular),
+        b"100755" => Ok(Mode::Executable),
+        b"120000" | b"160000" => Ok(Mode::Other),
+        _ => Err(invalid()),
     }
 }
 
 fn path(bytes: &[u8]) -> io::Result<&Path> {
-    if bytes.is_empty() { return Err(invalid()); }
+    if bytes.is_empty() {
+        return Err(invalid());
+    }
     Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
@@ -585,8 +1112,13 @@ fn single_hunk(patch: &[u8], wanted: usize) -> io::Result<Vec<u8>> {
     for line in patch.split_inclusive(|&b| b == b'\n') {
         if line.starts_with(b"@@ ") {
             header_end.get_or_insert(offset);
-            if index == wanted { selected = Some(offset); }
-            if selected.is_some() && index > wanted { end = offset; break; }
+            if index == wanted {
+                selected = Some(offset);
+            }
+            if selected.is_some() && index > wanted {
+                end = offset;
+                break;
+            }
             index += 1;
         }
         offset += line.len();
@@ -601,22 +1133,34 @@ fn single_hunk(patch: &[u8], wanted: usize) -> io::Result<Vec<u8>> {
 }
 
 fn command_input(command: &mut Command, input: &[u8]) -> io::Result<()> {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let (result, write) = thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
-        (child.wait_with_output(), writer.join().expect("Git stdin writer panicked"))
+        (
+            child.wait_with_output(),
+            writer.join().expect("Git stdin writer panicked"),
+        )
     });
     let result = result?;
-    if !result.status.success() { return Err(git_failure(&result.stderr)); }
+    if !result.status.success() {
+        return Err(git_failure(&result.stderr));
+    }
     write
 }
 
 fn parse_records<'a, const N: usize, T>(
-    mut bytes: &'a [u8], mut make: impl FnMut([&'a [u8]; N]) -> io::Result<T>,
+    mut bytes: &'a [u8],
+    mut make: impl FnMut([&'a [u8]; N]) -> io::Result<T>,
 ) -> io::Result<Vec<T>> {
     let mut output = Vec::new();
-    while !bytes.is_empty() { output.push(make(fields(&mut bytes)?)?); }
+    while !bytes.is_empty() {
+        output.push(make(fields(&mut bytes)?)?);
+    }
     Ok(output)
 }
 
@@ -633,7 +1177,11 @@ fn fields<'a, const N: usize>(rest: &mut &'a [u8]) -> io::Result<[&'a [u8]; N]> 
 }
 
 fn oid(bytes: &[u8]) -> io::Result<&str> {
-    if !matches!(bytes.len(), 40 | 64) || !bytes.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !matches!(bytes.len(), 40 | 64)
+        || !bytes
+            .iter()
+            .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(rejected("Expected a full Git object ID"));
     }
     str::from_utf8(bytes).map_err(|_| invalid())
@@ -644,7 +1192,9 @@ fn output_oid(bytes: &[u8]) -> io::Result<&str> {
 }
 
 fn git_failure(stderr: &[u8]) -> io::Error {
-    if stderr.is_empty() { return rejected("Git command failed"); }
+    if stderr.is_empty() {
+        return rejected("Git command failed");
+    }
     rejected(display(stderr.strip_suffix(b"\n").unwrap_or(stderr)))
 }
 
@@ -673,7 +1223,9 @@ mod tests {
             this
         }
 
-        fn root(&self) -> &Path { self.0.path() }
+        fn root(&self) -> &Path {
+            self.0.path()
+        }
 
         fn run(&self, args: &[&str]) -> Vec<u8> {
             checked(git(self.root()).args(args)).unwrap()
@@ -686,7 +1238,9 @@ mod tests {
         fn commit(&self, subject: &str) -> String {
             self.run(&["add", "-A"]);
             self.run(&["commit", "-qm", subject]);
-            output_oid(&self.run(&["rev-parse", "HEAD"])).unwrap().into()
+            output_oid(&self.run(&["rev-parse", "HEAD"]))
+                .unwrap()
+                .into()
         }
     }
 
@@ -700,7 +1254,11 @@ mod tests {
         let initial = repo.commit("root");
         let roots = commit_files(repo.root(), &initial, None).unwrap();
         let file = roots.iter().find(|f| f.path == odd).unwrap();
-        assert!(commit_diff(repo.root(), &initial, None, file).unwrap().ends_with(b"+odd path\n"));
+        assert!(
+            commit_diff(repo.root(), &initial, None, file)
+                .unwrap()
+                .ends_with(b"+odd path\n")
+        );
         assert!(commit_files(repo.root(), &initial, Some(1)).is_err());
 
         std::fs::remove_file(repo.root().join("switch")).unwrap();
@@ -708,10 +1266,17 @@ mod tests {
         repo.write("switch/child", "nested file\n");
         let tip = repo.commit("file becomes a directory");
         let files = commit_files(repo.root(), &tip, None).unwrap();
-        let removed = files.iter().find(|f| f.path == Path::new("switch")).unwrap();
+        let removed = files
+            .iter()
+            .find(|f| f.path == Path::new("switch"))
+            .unwrap();
         let patch = commit_diff(repo.root(), &tip, None, removed).unwrap();
         assert!(patch.ends_with(b"-original file\n"));
-        assert!(!patch.windows(b"nested file".len()).any(|bytes| bytes == b"nested file"));
+        assert!(
+            !patch
+                .windows(b"nested file".len())
+                .any(|bytes| bytes == b"nested file")
+        );
     }
 
     #[test]
@@ -720,7 +1285,9 @@ mod tests {
         let mut contents = (1..=24).map(|n| format!("line {n}\n")).collect::<String>();
         repo.write("file", &contents);
         let base = repo.commit("base");
-        contents = contents.replace("line 1\n", "first changed\n").replace("line 24\n", "last changed\n");
+        contents = contents
+            .replace("line 1\n", "first changed\n")
+            .replace("line 24\n", "last changed\n");
         repo.write("file", &contents);
         let tip = repo.commit("two hunks");
         checkout_commit(repo.root(), &base).unwrap();
@@ -750,7 +1317,11 @@ mod tests {
         let files = stash_files(repo.root(), &first).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, Path::new("first"));
-        assert!(stash_diff(repo.root(), &first, &files[0]).unwrap().ends_with(b"+untracked from first\n"));
+        assert!(
+            stash_diff(repo.root(), &first, &files[0])
+                .unwrap()
+                .ends_with(b"+untracked from first\n")
+        );
         apply_stash(repo.root(), &first).unwrap();
         assert!(repo.root().join("first").is_file());
         assert!(!repo.root().join("second").exists());
@@ -763,18 +1334,31 @@ mod tests {
         repo.write("base", "base\n");
         let base = repo.commit("base");
         create_branch(repo.root(), "feature", &base).unwrap();
-        let selected = branches(repo.root()).unwrap().into_iter().find(|b| b.name == "feature").unwrap();
+        let selected = branches(repo.root())
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "feature")
+            .unwrap();
         checkout_branch(repo.root(), &selected).unwrap();
         assert!(delete_branch(repo.root(), &selected).is_err());
         repo.write("other", "unmerged\n");
         repo.commit("unmerged");
         repo.run(&["switch", "main"]);
         assert!(delete_branch(repo.root(), &selected).is_err());
-        let fresh = branches(repo.root()).unwrap().into_iter().find(|b| b.name == "feature").unwrap();
+        let fresh = branches(repo.root())
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "feature")
+            .unwrap();
         assert!(delete_branch(repo.root(), &fresh).is_err());
         repo.run(&["branch", "-f", "feature", &base]);
         delete_branch(repo.root(), &selected).unwrap();
-        assert!(branches(repo.root()).unwrap().iter().all(|b| b.name != "feature"));
+        assert!(
+            branches(repo.root())
+                .unwrap()
+                .iter()
+                .all(|b| b.name != "feature")
+        );
     }
 
     #[test]
@@ -790,8 +1374,16 @@ mod tests {
         repo.run(&["switch", "destination"]);
         cherry_pick(repo.root(), &[&first, &second], None).unwrap();
         let log = commits(repo.root(), None, 2).unwrap();
-        assert_eq!(log.iter().map(|row| row.subject.as_str()).collect::<Vec<_>>(), ["second pick", "first pick"]);
-        assert_eq!(std::fs::read_to_string(repo.root().join("file")).unwrap(), "second\n");
+        assert_eq!(
+            log.iter()
+                .map(|row| row.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["second pick", "first pick"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root().join("file")).unwrap(),
+            "second\n"
+        );
     }
 
     #[test]
@@ -824,10 +1416,20 @@ mod tests {
     #[test]
     fn graph_retains_both_merge_edges_until_they_rejoin() {
         fn entry(id: &str, parents: &[&str]) -> Commit {
-            Commit { oid: id.into(), parents: parents.iter().map(|&id| id.into()).collect(),
-                author: String::new(), date: String::new(), subject: String::new() }
+            Commit {
+                oid: id.into(),
+                parents: parents.iter().map(|&id| id.into()).collect(),
+                author: String::new(),
+                date: String::new(),
+                subject: String::new(),
+            }
         }
-        let commits = [entry("merge", &["left", "right"]), entry("right", &["root"]), entry("left", &["root"]), entry("root", &[])];
+        let commits = [
+            entry("merge", &["left", "right"]),
+            entry("right", &["root"]),
+            entry("left", &["root"]),
+            entry("root", &[]),
+        ];
         let rows = graph(&commits);
         assert_eq!(rows[0].after, ["left", "right"]);
         assert_eq!(rows[1].lane, 1);
