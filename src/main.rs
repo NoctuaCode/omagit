@@ -1,29 +1,20 @@
-mod app;
-mod config;
-#[path = "git/diff.rs"]
-mod diff;
-#[cfg(test)]
-#[path = "git/tests.rs"]
-mod git_tests;
-#[path = "git/history.rs"]
-mod history;
-#[path = "git/index.rs"]
-mod index;
-#[path = "git/operation.rs"]
-mod operation;
-mod provider;
-#[path = "git/rewrite.rs"]
-mod rewrite;
-#[path = "git/stash.rs"]
-mod stash;
-#[path = "git/status.rs"]
-mod status;
-#[path = "git/worktree.rs"]
-mod worktree;
+mod desktop;
+mod preview;
+mod ui;
+mod workspace;
 
-fn main() -> std::io::Result<()> {
-    let mut terminal = ratatui::init();
-    let result = app::run(&mut terminal);
-    let restored = ratatui::try_restore();
-    result.and(restored)
+use std::io;
+
+use ratatui::crossterm::{
+    event::{DisableBracketedPaste, EnableBracketedPaste},
+    execute,
+};
+
+fn main() -> io::Result<()> {
+    let directory = std::env::current_dir()?;
+    let mut terminal = ratatui::try_init()?;
+    let result = execute!(io::stdout(), EnableBracketedPaste)
+        .and_then(|()| ui::run(&mut terminal, &directory));
+    let paste = execute!(io::stdout(), DisableBracketedPaste);
+    result.and(paste).and(ratatui::try_restore())
 }
