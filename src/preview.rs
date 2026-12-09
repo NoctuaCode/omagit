@@ -9,6 +9,7 @@ use ratatui::{
 };
 
 use crate::{
+    config::Settings,
     desktop::{Palette, mix},
     workspace::{Patch, path_label},
 };
@@ -226,7 +227,7 @@ impl Preview {
         &self,
         frame: &mut Frame<'_>,
         area: Rect,
-        stacked: bool,
+        settings: Settings,
         scroll: usize,
         selected: Option<usize>,
         palette: Palette,
@@ -236,7 +237,7 @@ impl Preview {
             return;
         }
 
-        let stacked = area.height >= 2 && (stacked || area.width == 1);
+        let stacked = area.height >= 2 && (settings.stacked || area.width == 1);
         let widths = Self::pane_widths(area.width, stacked);
         let (mut before, mut after) = if stacked {
             let height = area.height / 2;
@@ -254,10 +255,9 @@ impl Preview {
         };
 
         let buf = frame.buffer_mut();
-        let base = Style::default()
-            .bg(palette.background)
-            .fg(palette.foreground);
-        let tint = |color| base.bg(mix(palette.background, color, 48)).fg(color);
+        let surface = palette.surface(settings.transparent);
+        let base = Style::default().bg(surface).fg(palette.foreground);
+        let tint = |color| base.bg(mix(surface, color, 48)).fg(color);
         let muted = base.fg(palette.muted);
         let heading = base.fg(palette.accent).add_modifier(Modifier::BOLD);
         let selected = selected
@@ -432,7 +432,10 @@ mod tests {
                     preview.draw(
                         frame,
                         area,
-                        stacked,
+                        Settings {
+                            stacked,
+                            ..Settings::default()
+                        },
                         preview.len() - height - 1,
                         None,
                         Palette::default(),

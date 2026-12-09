@@ -1,3 +1,4 @@
+mod config;
 mod desktop;
 mod preview;
 mod ui;

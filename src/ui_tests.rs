@@ -6,7 +6,190 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use ratatui::{Terminal, backend::TestBackend};
+
 use super::{App, KeyCode, KeyEvent, KeyModifiers};
+use crate::config::Settings;
+
+#[test]
+fn first_load_creates_a_commented_config_without_a_toggle() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    let previous = Settings::load(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Toggle with prefix then T.\ntransparent = false"));
+    assert!(text.contains("Toggle with prefix then t.\nstacked = false"));
+    assert!(text.contains("prefix = \"ctrl-b\""));
+    Settings {
+        transparent: true,
+        ..previous
+    }
+    .save(&path, previous)
+    .unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Toggle with prefix then T.\ntransparent = true"));
+    assert!(text.contains("Toggle with prefix then t.\nstacked = false"));
+}
+
+#[test]
+fn saving_preferences_preserves_toml_comments_and_formatting() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    let original = "\
+# Personal settings
+[layout]  # Diff panes
+\"stacked\"  =  false  # Stack on narrow terminals
+
+[appearance]
+# Let the terminal supply the background.
+transparent = false # Opt in
+
+[keys]
+prefix = 'Ctrl+A' # Use a different prefix
+
+[other]
+label = 'keep # literally'  # Leave unknown settings alone.
+
+# End of file
+";
+    fs::write(&path, original).unwrap();
+    let previous = Settings::load(&path).unwrap();
+    let transparent = Settings {
+        transparent: true,
+        ..previous
+    };
+    transparent.save(&path, previous).unwrap();
+    Settings {
+        stacked: true,
+        ..transparent
+    }
+    .save(&path, transparent)
+    .unwrap();
+
+    let expected = original
+        .replace("\"stacked\"  =  false", "\"stacked\"  =  true")
+        .replace("transparent = false", "transparent = true");
+    assert_eq!(fs::read_to_string(path).unwrap(), expected);
+}
+
+#[test]
+fn refuses_to_overwrite_an_invalid_settings_file() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    let previous = Settings::default();
+    let changed = Settings {
+        transparent: true,
+        ..previous
+    };
+    for invalid in [
+        "[appearance\n",
+        "[layout]\nstacked = \"yes\"\n",
+        "[keys]\nprefix = 2\n",
+        "[keys]\nprefix = \"ctrl-d\"\n",
+        "[keys]\nprefix = \"ctrl-i\"\n",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(
+            Settings::load(&path).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            changed.save(&path, previous).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn secondary_shortcuts_require_a_one_shot_prefix_in_tree_and_diff() {
+    let fixture = Fixture::new();
+    let mut app = App::new(&fixture.repo);
+    let prefix = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    let before = app.settings;
+    let palette = app.theme.palette;
+    let normal = app.bindings(150, palette).to_string();
+    assert!(normal.contains("Ctrl+B More"));
+    assert!(!normal.contains("Layout"));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(app.settings == before);
+
+    app.key(prefix);
+    assert_eq!(app.bindings(150, palette).to_string(), normal);
+    let popup = screen(&mut app);
+    assert!(popup.contains("Which-Key · Ctrl+B") && popup.contains("Toggle transparency"));
+    assert!(!app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(!app.settings.stacked);
+
+    app.key(prefix);
+    key(&mut app, KeyCode::Char('t'));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(app.settings.stacked);
+
+    app.in_preview = true;
+    app.key(prefix);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.in_preview);
+    key(&mut app, KeyCode::Char('T'));
+    assert!(!app.settings.transparent);
+    app.key(prefix);
+    app.key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+    assert!(app.settings.transparent);
+}
+
+#[test]
+fn configured_prefix_replaces_ctrl_b() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("config.toml");
+    fs::write(&path, "[keys]\nprefix = 'Ctrl+A'\n").unwrap();
+    let mut app = App::new(&fixture.repo);
+    app.settings = Settings::load(&path).unwrap();
+    let bindings = app.bindings(80, app.theme.palette).to_string();
+    assert!(bindings.contains("Ctrl+A More"));
+    app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(!app.settings.stacked);
+    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Char('t'));
+    assert!(app.settings.stacked);
+}
+
+#[test]
+fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
+    let fixture = Fixture::new();
+    let mut app = App::new(&fixture.repo);
+    app.settings.prefix = 'a';
+    key(&mut app, KeyCode::Char('?'));
+    assert!(!screen(&mut app).contains("Search keybindings"));
+    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+    assert!(screen(&mut app).contains("Search keybindings"));
+
+    for ch in "dscd".chars() {
+        key(&mut app, KeyCode::Char(ch));
+    }
+    assert!(screen(&mut app).contains("Discard changes"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("Discard changes"));
+    for _ in 0..4 {
+        key(&mut app, KeyCode::Backspace);
+    }
+    app.paste("ctrl+a T");
+    let matches = screen(&mut app);
+    assert!(matches.contains("Ctrl+A T") && matches.contains("Toggle transparency"));
+    assert!(!matches.contains("Discard changes"));
+    key(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app).contains("Toggle transparency"));
+    assert!(!app.settings.transparent);
+}
+
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().to_string()
+}
 
 #[test]
 fn stages_and_unstages_the_marked_folder_and_file_only() {

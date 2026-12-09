@@ -6,6 +6,6 @@ edition = "2024"
 [dependencies]
 ratatui = "0.30.2"
 serde_yaml_ng = "0.10"
-toml = "1.2"
+toml_edit = "0.25.21"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

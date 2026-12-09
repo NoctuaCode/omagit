@@ -36,9 +36,21 @@ impl Default for Palette {
     }
 }
 
+pub(crate) fn config_home() -> Option<PathBuf> {
+    xdg_config().or_else(home_config)
+}
+
 impl Palette {
+    pub(crate) fn surface(self, transparent: bool) -> Color {
+        if transparent {
+            Color::Reset
+        } else {
+            self.background
+        }
+    }
+
     fn parse(text: &str) -> Option<Self> {
-        let colors: toml::Table = text.parse().ok()?;
+        let colors = toml_edit::Document::parse(text).ok()?;
         let color = |key: &str| {
             let hex = colors.get(key)?.as_str()?.strip_prefix('#')?;
             if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {

@@ -14,8 +14,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    config::Settings,
     desktop::{self, Palette, Theme},
     preview::Preview,
     workspace::{self, Action, Branch, Change, Layer, Status, Workspace, path_label},
@@ -176,6 +178,84 @@ fn rank(name: &str, query: &str) -> Option<(u8, usize)> {
     Some((if end - start == query.len() { 2 } else { 3 }, end))
 }
 
+const DIRECT_BINDINGS: &[(&str, &str)] = &[
+    ("j/k / ↑↓", "Move through the tree"),
+    ("h", "Fold or move to the parent"),
+    ("l / Enter", "Open a tree item or focus the diff"),
+    ("Tab", "Focus the diff from the tree"),
+    ("v", "Mark a file or folder"),
+    ("Esc", "Clear tree marks"),
+    ("Space", "Stage or unstage files"),
+    ("d", "Discard changes"),
+    ("s", "Stash changes"),
+    ("c", "Commit staged changes"),
+    ("b", "Switch or create a branch"),
+    ("j/k / ↑↓", "Select a diff hunk"),
+    ("Space", "Stage or unstage a hunk"),
+    ("h / ← / Esc / Tab", "Return from the diff to the tree"),
+    ("Ctrl+D / Ctrl+U", "Scroll the diff by half a page"),
+    ("PgDn / PgUp", "Scroll the diff by a page"),
+    ("q / Ctrl+C", "Quit Sindri"),
+    ("Enter", "Confirm or select in a dialog"),
+    ("Alt+Enter", "Insert a line in the commit message"),
+    ("↑↓ / Ctrl+N/P", "Move in the branch picker"),
+    ("j/k / ↑↓", "Scroll paths in a confirmation"),
+    ("Esc", "Close a dialog or popup"),
+];
+
+const PREFIX_BINDINGS: &[(&str, &str)] = &[
+    ("t", "Toggle diff layout"),
+    ("T", "Toggle transparency"),
+    ("y", "Copy path"),
+    ("r", "Refresh changes"),
+    ("?", "Search keybindings"),
+];
+
+struct KeybindSearch {
+    prefix: String,
+    query: String,
+    matches: Vec<((u8, usize), usize)>,
+    cursor: usize,
+}
+
+impl KeybindSearch {
+    fn new(prefix: char) -> Self {
+        let mut search = Self {
+            prefix: format!("Ctrl+{}", prefix.to_ascii_uppercase()),
+            query: String::new(),
+            matches: Vec::new(),
+            cursor: 0,
+        };
+        search.filter();
+        search
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.trim();
+        let suffix = query
+            .get(..self.prefix.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(&self.prefix))
+            .map_or(query, |_| query[self.prefix.len()..].trim_start());
+        self.matches.clear();
+        for (index, &(key, label)) in DIRECT_BINDINGS.iter().chain(PREFIX_BINDINGS).enumerate() {
+            let key_query = if index < DIRECT_BINDINGS.len() {
+                query
+            } else {
+                suffix
+            };
+            if let Some(score) = [rank(key, key_query), rank(label, query)]
+                .into_iter()
+                .flatten()
+                .min()
+            {
+                self.matches.push((score, index));
+            }
+        }
+        self.matches.sort_unstable();
+        self.cursor = 0;
+    }
+}
+
 enum Dialog {
     Confirm {
         action: Action,
@@ -184,6 +264,8 @@ enum Dialog {
     },
     Commit(String),
     Branch(Picker),
+    WhichKey,
+    Keybinds(KeybindSearch),
 }
 
 struct App {
@@ -203,7 +285,7 @@ struct App {
     in_preview: bool,
     /// The tree refreshed, so the loaded preview may be outdated.
     stale: bool,
-    stacked: bool,
+    settings: Settings,
     dialog: Option<Dialog>,
     message: String,
     theme: Theme,
@@ -211,6 +293,13 @@ struct App {
 
 pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Result<()> {
     let mut app = App::new(directory);
+    let config_path = desktop::config_home().map(|base| base.join("sindri/config.toml"));
+    if let Some(path) = &config_path {
+        match Settings::load(path) {
+            Ok(settings) => app.settings = settings,
+            Err(error) => app.message = format!("Could not load settings: {error}"),
+        }
+    }
     let mut dirty = true;
     let mut last_theme = Instant::now();
     loop {
@@ -224,8 +313,18 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
         if event::poll(period.saturating_sub(last_theme.elapsed()))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let previous = app.settings;
                     if app.key(key) {
                         return Ok(());
+                    }
+                    if app.settings != previous {
+                        let result = config_path
+                            .as_deref()
+                            .ok_or_else(|| io::Error::other("no XDG_CONFIG_HOME or HOME"))
+                            .and_then(|path| app.settings.save(path, previous));
+                        if let Err(error) = result {
+                            app.message = format!("Could not save settings: {error}");
+                        }
                     }
                     dirty = true;
                 }
@@ -261,7 +360,7 @@ impl App {
             hunk: 0,
             in_preview: false,
             stale: false,
-            stacked: false,
+            settings: Settings::default(),
             dialog: None,
             message: String::new(),
             theme: Theme::new(),
@@ -485,7 +584,7 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Tab => {
                 self.in_preview = false
             }
-            KeyCode::Char('q' | 't' | 'c' | 'b' | 'r') | KeyCode::PageUp | KeyCode::PageDown => {
+            KeyCode::Char('q' | 'c' | 'b') | KeyCode::PageUp | KeyCode::PageDown => {
                 return false;
             }
             _ => (),
@@ -520,6 +619,12 @@ impl App {
                     .extend(text.trim().chars().filter(|ch| !ch.is_control()));
                 picker.filter();
             }
+            Some(Dialog::Keybinds(search)) => {
+                search
+                    .query
+                    .extend(text.trim().chars().filter(|ch| !ch.is_control()));
+                search.filter();
+            }
             _ => (),
         }
     }
@@ -531,6 +636,15 @@ impl App {
     fn key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return true;
+        }
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char(self.settings.prefix)
+            && matches!(self.dialog, None | Some(Dialog::WhichKey))
+        {
+            if key.kind == KeyEventKind::Press {
+                self.dialog = Some(Dialog::WhichKey);
+            }
+            return false;
         }
         if let Some(dialog) = self.dialog.take() {
             self.dialog = self.dialog_key(dialog, key);
@@ -610,20 +724,6 @@ impl App {
                     });
                 }
             }
-            KeyCode::Char('y') => {
-                if let (Some(row), Some(workspace)) = (focused, &self.workspace) {
-                    let path = match &row.node {
-                        Node::File(path) | Node::Folder(path) => workspace.root.join(path),
-                        Node::Project => workspace.root.clone(),
-                        _ => return false,
-                    };
-                    self.message = match desktop::copy_path(&path) {
-                        Ok(()) => format!("Copied {}", path_label(&path)),
-                        Err(error) => error.to_string(),
-                    };
-                }
-            }
-            KeyCode::Char('t') => self.stacked = !self.stacked,
             KeyCode::Tab => self.enter_preview(),
             KeyCode::PageDown => self.scroll(true, self.preview_height),
             KeyCode::PageUp => self.scroll(false, self.preview_height),
@@ -642,13 +742,49 @@ impl App {
                     }
                 }
             }
+            _ => (),
+        }
+        false
+    }
+
+    fn prefixed_key(&mut self, key: KeyEvent) -> Option<Dialog> {
+        if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('t') => self.settings.stacked = !self.settings.stacked,
+            KeyCode::Char('T') => {
+                self.settings.transparent = !self.settings.transparent;
+                self.message = if self.settings.transparent {
+                    "Terminal transparency on".into()
+                } else {
+                    "Terminal transparency off".into()
+                };
+            }
+            KeyCode::Char('y') => {
+                if let (Some(row), Some(workspace)) = (self.rows.get(self.cursor), &self.workspace)
+                {
+                    let path = match &row.node {
+                        Node::File(path) | Node::Folder(path) => workspace.root.join(path),
+                        Node::Project => workspace.root.clone(),
+                        _ => return None,
+                    };
+                    self.message = match desktop::copy_path(&path) {
+                        Ok(()) => format!("Copied {}", path_label(&path)),
+                        Err(error) => error.to_string(),
+                    };
+                }
+            }
             KeyCode::Char('r') => {
                 self.message.clear();
                 self.refresh();
             }
+            KeyCode::Char('?') => {
+                return Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+            }
             _ => (),
         }
-        false
+        None
     }
 
     fn dialog_key(&mut self, mut dialog: Dialog, key: KeyEvent) -> Option<Dialog> {
@@ -657,6 +793,23 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut dialog {
+            Dialog::WhichKey if key.kind == KeyEventKind::Press => return self.prefixed_key(key),
+            Dialog::WhichKey => (),
+            Dialog::Keybinds(search) => match key.code {
+                KeyCode::Down => {
+                    search.cursor = (search.cursor + 1).min(search.matches.len().saturating_sub(1));
+                }
+                KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
+                KeyCode::Backspace => {
+                    search.query.pop();
+                    search.filter();
+                }
+                KeyCode::Char(ch) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    search.query.push(ch);
+                    search.filter();
+                }
+                _ => (),
+            },
             Dialog::Confirm {
                 action,
                 targets,
@@ -738,7 +891,7 @@ impl App {
         let palette = self.theme.palette;
         let base = Style::default()
             .fg(palette.foreground)
-            .bg(palette.background);
+            .bg(palette.surface(self.settings.transparent));
         let border = base.fg(palette.muted);
         let title = " Sindri ";
         let outer = Block::bordered()
@@ -755,6 +908,7 @@ impl App {
                 Rect::new(body.x, body.bottom(), body.width, 1),
             );
         }
+        let stacked = self.settings.stacked;
         let left_width = area.width.div_ceil(6).min(body.width);
         let left = Rect::new(body.x, body.y, left_width, body.height);
         let right = Rect::new(left.right(), body.y, body.width - left_width, body.height);
@@ -779,11 +933,7 @@ impl App {
                     format!(" · {total} files")
                 }
             };
-            let layout = if self.stacked {
-                "stacked"
-            } else {
-                "side by side"
-            };
+            let layout = if stacked { "stacked" } else { "side by side" };
             format!(" {name}{files} · {layout} ")
         } else {
             " Preview ".into()
@@ -798,7 +948,7 @@ impl App {
             .title(Span::styled(preview_title, base.fg(palette.accent)));
         let inner = panel.inner(right);
         frame.render_widget(panel, right);
-        let panes_height = if inner.height >= 2 && (self.stacked || inner.width == 1) {
+        let panes_height = if inner.height >= 2 && (stacked || inner.width == 1) {
             inner.height / 2
         } else {
             inner.height
@@ -809,7 +959,7 @@ impl App {
                 .max(1),
         );
         if let Some((_, preview)) = &mut self.preview {
-            self.preview_scroll = preview.layout(inner, self.stacked, self.preview_scroll);
+            self.preview_scroll = preview.layout(inner, stacked, self.preview_scroll);
             self.preview_scroll = self
                 .preview_scroll
                 .min(preview.len().saturating_sub(self.preview_height));
@@ -817,7 +967,7 @@ impl App {
                 preview.draw(
                     frame,
                     inner,
-                    self.stacked,
+                    self.settings,
                     self.preview_scroll,
                     self.in_preview.then_some(self.hunk),
                     palette,
@@ -846,53 +996,53 @@ impl App {
     fn bindings(&self, width: u16, palette: Palette) -> Line<'static> {
         let active = Style::default().fg(palette.foreground);
         let muted = Style::default().fg(palette.muted);
-        let commit = if self.can_commit() { active } else { muted };
         let width = usize::from(width);
+        let commit = if self.can_commit() { active } else { muted };
+        let more = Span::styled(
+            format!(" Ctrl+{} More ", self.settings.prefix.to_ascii_uppercase()),
+            active,
+        );
         let candidates: [(&str, &str, &str); 3] = if self.in_preview {
             [
                 (
-                    " ↑↓/jk Hunk  Space Stage/Unstage hunk  ^d/^u Scroll  h/Esc/Tab Tree  t Layout  ",
-                    "  b Branch  r Refresh  q Quit ",
+                    " ↑↓/jk Hunk  Space Stage/Unstage hunk  ^d/^u Scroll  h/Esc/Tab Tree  ",
+                    "  b Branch  q Quit ",
                     "c Commit",
                 ),
                 (
-                    " jk Hunk  ␣ Stage±  ^d^u Scroll  h Tree  t View  ",
-                    "  q Quit ",
+                    " jk Hunk  ␣ Stage±  ^d^u Scroll  h Tree  ",
+                    "  b Branch  q Quit ",
                     "c Commit",
                 ),
-                (" jk ␣ ^d^u h t ", " q ", "c"),
+                (" jk ␣ ^d^u h ", " b q ", "c"),
             ]
         } else {
             [
                 (
-                    " ↑↓/jk Move  h Fold  l/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  y Copy  ",
-                    "  b Branch  t Layout  ^d/^u Scroll  r Refresh  q Quit ",
+                    " ↑↓/jk Move  h Fold  l/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  ",
+                    "  b Branch  ^d/^u Scroll  q Quit ",
                     "c Commit",
                 ),
                 (
-                    " jk/↑↓  h Fold  l/↵ Diff  v Mark  ␣ Stage±  d Discard  s Stash  y Copy  ",
-                    "  b Branch  t View  q Quit ",
+                    " jk/↑↓  h Fold  l/↵ Open  v Mark  ␣ Stage±  d Discard  s Stash  ",
+                    "  b Branch  q Quit ",
                     "c Commit",
                 ),
-                (" jk↑↓ h l↵ v ␣ d s y ", " b t q ", "c"),
+                (" jk↑↓ h l↵ v ␣ d s ", " b q ", "c"),
             ]
         };
         for (start, end, label) in candidates {
-            let line = Line::from(vec![
-                Span::styled(start, active),
-                Span::styled(label, commit),
-                Span::styled(end, active),
-            ]);
-            if line.width() <= width {
-                return line.alignment(Alignment::Center);
+            if start.width() + label.width() + end.width() + more.width() <= width {
+                return Line::from(vec![
+                    Span::styled(start, active),
+                    Span::styled(label, commit),
+                    Span::styled(end, active),
+                    more,
+                ])
+                .alignment(Alignment::Center);
             }
         }
-        let fallback = if self.in_preview {
-            "jk␣ h tcq"
-        } else {
-            "jkhl v␣dsycbtq"
-        };
-        Line::styled(fallback, active).alignment(Alignment::Center)
+        Line::from(more).alignment(Alignment::Center)
     }
 
     fn draw_tree(&self, frame: &mut Frame<'_>, area: Rect, palette: Palette) {
@@ -902,7 +1052,7 @@ impl App {
         }
         let base = Style::default()
             .fg(palette.foreground)
-            .bg(palette.background);
+            .bg(palette.surface(self.settings.transparent));
         if self.rows.is_empty() {
             frame.render_widget(
                 Paragraph::new("No hosts").style(base.fg(palette.muted)),
@@ -1021,19 +1171,30 @@ impl App {
 
     fn draw_dialog(&self, frame: &mut Frame<'_>, dialog: &Dialog, palette: Palette) {
         let term = frame.area();
-        let width = term.width.saturating_sub(2).min(76);
-        let top = (u32::from(term.height) * 2 / 7) as u16;
-        let max_height = term.height.saturating_sub(top);
-        if width < 3 || max_height < 3 {
-            return;
-        }
+        let which_key = matches!(dialog, Dialog::WhichKey);
+        let shortcut_popup = which_key || matches!(dialog, Dialog::Keybinds(_));
+        let width = term
+            .width
+            .saturating_sub(2)
+            .min(if which_key { 38 } else { 76 });
         let (name, requested_height) = match dialog {
             Dialog::Confirm {
                 action, targets, ..
             } => (action.label(), 3 + targets.len().clamp(1, 10) as u16),
             Dialog::Commit(_) => ("Commit staged changes", 8),
             Dialog::Branch(_) => ("Switch branch", 14),
+            Dialog::WhichKey => ("Which-Key", PREFIX_BINDINGS.len() as u16 + 2),
+            Dialog::Keybinds(_) => ("Keybindings", 16),
         };
+        let top = if which_key {
+            term.height.saturating_sub(requested_height + 1).max(1)
+        } else {
+            (u32::from(term.height) * 2 / 7) as u16
+        };
+        let max_height = term.height.saturating_sub(top + u16::from(shortcut_popup));
+        if width < 3 || max_height < 3 {
+            return;
+        }
         let area = Rect::new(
             term.x + (term.width - width) / 2,
             term.y + top,
@@ -1042,22 +1203,78 @@ impl App {
         );
         let base = Style::default()
             .fg(palette.foreground)
-            .bg(palette.background);
+            .bg(palette.surface(self.settings.transparent));
         let accent = base.fg(palette.accent);
         let help = match dialog {
             Dialog::Commit(_) => " Enter Commit · Alt+Enter New line · Esc Cancel ",
             Dialog::Branch(_) => " ↑↓ / Ctrl+n/p Move · Enter Select · Esc Cancel ",
             Dialog::Confirm { .. } => " Enter Confirm · Esc Cancel · ↑↓ Scroll ",
+            Dialog::WhichKey => " Esc Cancel ",
+            Dialog::Keybinds(_) => " ↑↓ Browse · Esc Close ",
+        };
+        let title = if which_key {
+            format!(
+                " {name} · Ctrl+{} ",
+                self.settings.prefix.to_ascii_uppercase()
+            )
+        } else {
+            format!(" {name} ")
         };
         let popup = Block::bordered()
             .style(base)
             .border_style(accent)
-            .title(Span::styled(format!(" {name} "), accent))
+            .title(Span::styled(title, accent))
             .title_bottom(Line::styled(help, base.fg(palette.muted)).alignment(Alignment::Center));
         let body = popup.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(popup, area);
         match dialog {
+            Dialog::WhichKey => {
+                let lines: Vec<_> = PREFIX_BINDINGS
+                    .iter()
+                    .take(usize::from(body.height))
+                    .map(|(key, label)| {
+                        Line::from(vec![
+                            Span::styled(format!(" {key}  "), accent),
+                            Span::raw(*label),
+                        ])
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(lines).style(base), body);
+            }
+            Dialog::Keybinds(search) => {
+                let query = if search.query.is_empty() {
+                    " Search keybindings".into()
+                } else {
+                    format!(" » {}▏", search.query)
+                };
+                let mut lines = vec![Line::styled(query, accent)];
+                let height = usize::from(body.height.saturating_sub(1));
+                let start = search.cursor.saturating_sub(height.saturating_sub(1));
+                for (offset, &(_, index)) in
+                    search.matches.iter().skip(start).take(height).enumerate()
+                {
+                    let text = if let Some(&(key, label)) = DIRECT_BINDINGS.get(index) {
+                        format!(" {key}  ·  {label}")
+                    } else {
+                        let (key, label) = PREFIX_BINDINGS[index - DIRECT_BINDINGS.len()];
+                        format!(" {} {key}  ·  {label}", search.prefix)
+                    };
+                    let style = if start + offset == search.cursor {
+                        base.fg(palette.background).bg(palette.accent)
+                    } else {
+                        base
+                    };
+                    lines.push(Line::styled(text, style));
+                }
+                if search.matches.is_empty() {
+                    lines.push(Line::styled(
+                        " No matching keybindings",
+                        base.fg(palette.muted),
+                    ));
+                }
+                frame.render_widget(Paragraph::new(lines).style(base), body);
+            }
             Dialog::Confirm {
                 action,
                 targets,
