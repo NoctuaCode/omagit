@@ -185,6 +185,251 @@ fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
     assert!(!app.settings.transparent);
 }
 
+#[test]
+fn left_folds_an_open_folder_and_moves_a_closed_folder_to_its_parent() {
+    let fixture = Fixture::new();
+    fixture.write("group/file.txt", "new\n");
+    let mut app = App::new(&fixture.repo);
+
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("file.txt"));
+    key(&mut app, KeyCode::Left);
+    assert!(!screen(&mut app).contains("file.txt"));
+    key(&mut app, KeyCode::Left);
+    assert!(app.rows[app.cursor].node == super::Node::Project);
+}
+
+#[test]
+fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let mut app = App::new(&fixture.repo);
+    assert!(screen(&mut app).contains("main –"));
+
+    let remote = fixture.root.join("remote.git");
+    let peer = fixture.root.join("peer");
+    fixture.git(&[
+        "init",
+        "--bare",
+        "-q",
+        "-b",
+        "main",
+        remote.to_str().unwrap(),
+    ]);
+    fixture.git(&["remote", "add", "shared", remote.to_str().unwrap()]);
+    fixture.git(&["push", "-qu", "shared", "main"]);
+    fixture.git(&["config", "status.aheadBehind", "false"]);
+    fixture.git(&[
+        "clone",
+        "-q",
+        remote.to_str().unwrap(),
+        peer.to_str().unwrap(),
+    ]);
+    let peer_commit = || {
+        git(
+            &peer,
+            &[
+                "-c",
+                "user.name=Sindri Regression",
+                "-c",
+                "user.email=sindri@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-qm",
+                "remote change",
+            ],
+        );
+        git(&peer, &["push", "-q"]);
+    };
+    peer_commit();
+    app.refresh();
+    assert!(screen(&mut app).contains("main ="));
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    let fetch_head = fixture.repo.join(".git/FETCH_HEAD");
+    fs::write(&fetch_head, format!("{}\t\tprevious fetch\n", base.trim())).unwrap();
+
+    key(&mut app, KeyCode::Char('f'));
+    assert!(screen(&mut app).contains("Append to FETCH_HEAD (-a)"));
+    key(&mut app, KeyCode::Char('a'));
+    await_sync(&mut app);
+    assert!(screen(&mut app).contains("main ↓1"));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), base);
+    assert!(
+        fs::read_to_string(fetch_head)
+            .unwrap()
+            .contains("previous fetch\n")
+    );
+
+    app.in_preview = true;
+    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(
+        fixture.git(&["rev-parse", "HEAD"]),
+        git(&remote, &["rev-parse", "main"])
+    );
+    assert!(screen(&mut app).contains("main ="));
+
+    fixture.git(&[
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "-qm",
+        "local change",
+    ]);
+    fixture.write("staged.txt", "staged\n");
+    fixture.git(&["add", "staged.txt"]);
+    fixture.write("untracked.txt", "untracked\n");
+    app.refresh();
+    assert!(screen(&mut app).contains("main +*↑1"));
+    let local = fixture.git(&["rev-parse", "HEAD"]);
+    let before = git(&remote, &["rev-parse", "main"]);
+
+    app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("Confirm push"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), before);
+    app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), local);
+    assert!(screen(&mut app).contains("main +*="));
+
+    git(&peer, &["pull", "--ff-only", "-q"]);
+    peer_commit();
+    fixture.git(&["commit", "--no-gpg-sign", "-qm", "divergent local change"]);
+    let before = fixture.git(&["rev-parse", "HEAD"]);
+    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    let rendered = screen(&mut app);
+    assert!(rendered.contains("main *↑1↓1") && rendered.contains("Pull failed"));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        fixture.git(&["status", "--porcelain"]),
+        "?? untracked.txt\n"
+    );
+
+    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Char('r'));
+    await_sync(&mut app);
+    assert!(screen(&mut app).contains("main *↑1"));
+    assert_eq!(
+        fixture.git(&["rev-parse", "HEAD^"]),
+        git(&remote, &["rev-parse", "main"])
+    );
+
+    fixture.git(&["tag", "release-test"]);
+    app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    key(&mut app, KeyCode::Char('t'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(git(&remote, &["tag", "--list"]), "release-test\n");
+
+    prefix_force(&mut app);
+    assert!(screen(&mut app).contains("Rewrite the upstream"));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    let published = fixture.git(&["rev-parse", "HEAD"]);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), published);
+
+    key(&mut app, KeyCode::Char('c'));
+    assert!(screen(&mut app).contains("Amend last commit"));
+    key(&mut app, KeyCode::Char('a'));
+    assert!(screen(&mut app).contains("divergent local change"));
+    app.paste(" amended");
+    key(&mut app, KeyCode::Enter);
+    let amended = fixture.git(&["rev-parse", "HEAD"]);
+    assert_ne!(published, amended);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s"]),
+        "divergent local change amended\n"
+    );
+
+    prefix_force(&mut app);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), published);
+    prefix_force(&mut app);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(git(&remote, &["rev-parse", "main"]), amended);
+
+    git(&peer, &["fetch", "-q"]);
+    git(&peer, &["reset", "--hard", "origin/main"]);
+    peer_commit();
+    let advanced = git(&remote, &["rev-parse", "main"]);
+    for fetch_first in [false, true] {
+        if fetch_first {
+            key(&mut app, KeyCode::Char('f'));
+            key(&mut app, KeyCode::Enter);
+            await_sync(&mut app);
+        }
+        prefix_force(&mut app);
+        key(&mut app, KeyCode::Enter);
+        await_sync(&mut app);
+        assert!(screen(&mut app).contains("Push failed"));
+        assert_eq!(git(&remote, &["rev-parse", "main"]), advanced);
+    }
+}
+
+#[test]
+fn commit_menu_requires_staging_unless_empty_is_selected_and_can_sign_off() {
+    let fixture = Fixture::new();
+    fixture.write("base", "base\n");
+    fixture.commit_base();
+    let mut app = App::new(&fixture.repo);
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("No staged changes to commit."));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
+
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Char('e'));
+    app.paste("empty on purpose");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s"]),
+        "empty on purpose\n"
+    );
+    assert_eq!(fixture.git(&["diff", "HEAD^", "HEAD"]), "");
+
+    fixture.write("base", "updated\n");
+    fixture.git(&["add", "base"]);
+    app.refresh();
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Char('s'));
+    app.paste("signed off");
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        fixture
+            .git(&["log", "-1", "--format=%B"])
+            .contains("Signed-off-by: Sindri Regression <sindri@example.invalid>")
+    );
+    assert_eq!(fixture.git(&["show", "HEAD:base"]), "updated\n");
+}
+
+fn prefix_force(app: &mut App) {
+    app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    key(app, KeyCode::Char('f'));
+}
+
+fn await_sync(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.finish_sync() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git operation did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn screen(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();

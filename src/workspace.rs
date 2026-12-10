@@ -49,6 +49,8 @@ impl Change {
 #[derive(Default)]
 pub(crate) struct Status {
     pub branch: String,
+    pub has_upstream: bool,
+    pub ahead_behind: Option<(usize, usize)>,
     head: String,
     pub paths: BTreeMap<PathBuf, Change>,
 }
@@ -108,6 +110,23 @@ impl Branch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SyncAction {
+    Fetch,
+    Pull,
+    Push,
+}
+
+impl SyncAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
+            Self::Push => "Push",
+        }
+    }
+}
+
 pub(crate) struct Workspace {
     pub root: PathBuf,
     pub host: Option<String>,
@@ -131,6 +150,7 @@ impl Workspace {
             "--porcelain=v2",
             "-z",
             "--branch",
+            "--ahead-behind",
             "--untracked-files=all",
             "--ignore-submodules=none",
             "--no-renames",
@@ -147,6 +167,17 @@ impl Workspace {
             }
             if let Some(branch) = record.strip_prefix(b"# branch.head ") {
                 status.branch = label(branch);
+                continue;
+            }
+            if record.starts_with(b"# branch.upstream ") {
+                status.has_upstream = true;
+                continue;
+            }
+            if let Some(counts) = record.strip_prefix(b"# branch.ab ") {
+                status.ahead_behind = str::from_utf8(counts).ok().and_then(|counts| {
+                    let (ahead, behind) = counts.strip_prefix('+')?.split_once(" -")?;
+                    Some((ahead.parse().ok()?, behind.parse().ok()?))
+                });
                 continue;
             }
             if record.starts_with(b"# ") {
@@ -588,11 +619,75 @@ impl Workspace {
         checked(self.git().args(["switch", "--no-track", "-c", name])).map(drop)
     }
 
-    pub fn commit(&self, message: &str) -> io::Result<()> {
-        if !self.status()?.paths.values().any(Change::staged) {
+    pub fn commit(&self, message: &str, options: &[&str]) -> io::Result<()> {
+        if !options.contains(&"--amend")
+            && !options.contains(&"--allow-empty")
+            && !self.status()?.paths.values().any(Change::staged)
+        {
             return Err(io::Error::other("No staged changes to commit."));
         }
-        checked(self.git().args(["commit", "-m", message])).map(drop)
+        checked(self.git().arg("commit").args(options).args(["-m", message])).map(drop)
+    }
+
+    pub fn last_commit_message(&self) -> io::Result<String> {
+        let message = checked(self.git().args(["log", "-1", "--format=%B"]))?;
+        Ok(String::from_utf8_lossy(message.trim_ascii_end())
+            .chars()
+            .filter(|ch| matches!(ch, '\t' | '\n') || !ch.is_control())
+            .collect())
+    }
+
+    fn force_push_target(&self) -> io::Result<(std::ffi::OsString, std::ffi::OsString)> {
+        let branch = checked(self.git().args(["symbolic-ref", "HEAD"]))?;
+        let target = checked(self.git().args([
+            OsStr::new("for-each-ref"),
+            OsStr::new("--format=%(upstream:remotename)%00%(upstream:remoteref)"),
+            OsStr::from_bytes(branch.trim_ascii_end()),
+        ]))?;
+        let mut fields = target.trim_ascii_end().splitn(2, |&byte| byte == 0);
+        let remote = fields.next().unwrap_or_default();
+        let reference = fields.next().unwrap_or_default();
+        if remote.is_empty() || remote == b"." || !reference.starts_with(b"refs/heads/") {
+            return Err(io::Error::other(
+                "Force push requires a remote upstream branch.",
+            ));
+        }
+        checked(self.git().args(["rev-parse", "--verify", "@{upstream}"]))?;
+        let mut refspec = std::ffi::OsString::from("HEAD:");
+        refspec.push(OsStr::from_bytes(reference));
+        Ok((OsStr::from_bytes(remote).to_owned(), refspec))
+    }
+
+    pub fn start_sync(
+        &self,
+        action: SyncAction,
+        options: &[&str],
+    ) -> io::Result<std::thread::JoinHandle<io::Result<()>>> {
+        let mut command = self.git();
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        if matches!(action, SyncAction::Push) && options.contains(&"--set-upstream") {
+            command.args(["-c", "push.autoSetupRemote=true"]);
+        }
+        command.args(match action {
+            SyncAction::Fetch => &["fetch", "--no-recurse-submodules"][..],
+            SyncAction::Pull => &[
+                "pull",
+                "--no-squash",
+                "--no-autostash",
+                "--no-edit",
+                "--no-recurse-submodules",
+            ],
+            SyncAction::Push => &["push", "--recurse-submodules=no"],
+        });
+        command.args(options);
+        if options.contains(&"--force-with-lease") {
+            let (remote, refspec) = self.force_push_target()?;
+            command
+                .args(["--force-if-includes", "--no-follow-tags", "--"])
+                .arg(remote)
+                .arg(refspec);
+        }
+        std::thread::Builder::new().spawn(move || checked(&mut command).map(drop))
     }
 }
 
