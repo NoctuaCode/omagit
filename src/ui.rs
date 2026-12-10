@@ -1379,14 +1379,11 @@ impl App {
             badges.push('*');
         }
         match self.status.ahead_behind {
-            Some((0, 0)) => badges.push('='),
             Some((ahead, behind)) => {
-                if ahead > 0 {
-                    let _ = write!(badges, "↑{ahead}");
+                if badges.len() > 1 {
+                    badges.push(' ');
                 }
-                if behind > 0 {
-                    let _ = write!(badges, "↓{behind}");
-                }
+                let _ = write!(badges, "↑{ahead} ↓{behind}");
             }
             None if self.status.has_upstream => badges.push('?'),
             None if self.status.branch != "(detached)" => badges.push('–'),

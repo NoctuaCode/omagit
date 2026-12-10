@@ -246,7 +246,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     };
     peer_commit();
     app.refresh();
-    assert!(screen(&mut app).contains("main ="));
+    assert!(screen(&mut app).contains("main ↑0 ↓0"));
     let base = fixture.git(&["rev-parse", "HEAD"]);
     let fetch_head = fixture.repo.join(".git/FETCH_HEAD");
     fs::write(&fetch_head, format!("{}\t\tprevious fetch\n", base.trim())).unwrap();
@@ -255,7 +255,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     assert!(screen(&mut app).contains("Append to FETCH_HEAD (-a)"));
     key(&mut app, KeyCode::Char('a'));
     await_sync(&mut app);
-    assert!(screen(&mut app).contains("main ↓1"));
+    assert!(screen(&mut app).contains("main ↑0 ↓1"));
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), base);
     assert!(
         fs::read_to_string(fetch_head)
@@ -271,7 +271,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
         fixture.git(&["rev-parse", "HEAD"]),
         git(&remote, &["rev-parse", "main"])
     );
-    assert!(screen(&mut app).contains("main ="));
+    assert!(screen(&mut app).contains("main ↑0 ↓0"));
 
     fixture.git(&[
         "commit",
@@ -284,7 +284,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     fixture.git(&["add", "staged.txt"]);
     fixture.write("untracked.txt", "untracked\n");
     app.refresh();
-    assert!(screen(&mut app).contains("main +*↑1"));
+    assert!(screen(&mut app).contains("main +* ↑1 ↓0"));
     let local = fixture.git(&["rev-parse", "HEAD"]);
     let before = git(&remote, &["rev-parse", "main"]);
 
@@ -298,7 +298,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     key(&mut app, KeyCode::Enter);
     await_sync(&mut app);
     assert_eq!(git(&remote, &["rev-parse", "main"]), local);
-    assert!(screen(&mut app).contains("main +*="));
+    assert!(screen(&mut app).contains("main +* ↑0 ↓0"));
 
     git(&peer, &["pull", "--ff-only", "-q"]);
     peer_commit();
@@ -308,7 +308,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     key(&mut app, KeyCode::Enter);
     await_sync(&mut app);
     let rendered = screen(&mut app);
-    assert!(rendered.contains("main *↑1↓1") && rendered.contains("Pull failed"));
+    assert!(rendered.contains("main * ↑1 ↓1") && rendered.contains("Pull failed"));
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
     assert_eq!(
         fixture.git(&["status", "--porcelain"]),
@@ -318,7 +318,7 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
     key(&mut app, KeyCode::Char('p'));
     key(&mut app, KeyCode::Char('r'));
     await_sync(&mut app);
-    assert!(screen(&mut app).contains("main *↑1"));
+    assert!(screen(&mut app).contains("main * ↑1 ↓0"));
     assert_eq!(
         fixture.git(&["rev-parse", "HEAD^"]),
         git(&remote, &["rev-parse", "main"])
