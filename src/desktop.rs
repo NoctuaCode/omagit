@@ -200,12 +200,19 @@ pub fn hosts() -> BTreeSet<String> {
 }
 
 pub fn copy_path(path: &Path) -> io::Result<()> {
+    copy_bytes(path.as_os_str().as_encoded_bytes())
+}
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    copy_bytes(text.as_bytes())
+}
+
+fn copy_bytes(bytes: &[u8]) -> io::Result<()> {
     let candidates: [(&str, &str, &[&str]); 3] = [
         ("WAYLAND_DISPLAY", "wl-copy", &["--type", "text/plain"]),
         ("DISPLAY", "xclip", &["-selection", "clipboard"]),
         ("DISPLAY", "xsel", &["--clipboard", "--input"]),
     ];
-    let bytes = path.as_os_str().as_encoded_bytes();
     for (display, program, args) in candidates {
         if env::var_os(display).is_none_or(|value| value.is_empty()) {
             continue;

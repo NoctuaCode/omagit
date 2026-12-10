@@ -414,6 +414,973 @@ fn commit_menu_requires_staging_unless_empty_is_selected_and_can_sign_off() {
     assert_eq!(fixture.git(&["show", "HEAD:base"]), "updated\n");
 }
 
+#[test]
+fn branches_tab_previews_merge_and_remote_history_without_switching() {
+    let fixture = Fixture::new();
+    fixture.git(&["commit", "--no-gpg-sign", "--allow-empty", "-qm", "base"]);
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.git(&[
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "--date=2020-02-03T04:05:06+00:00",
+        "-qm",
+        "topic \x1b[31m",
+    ]);
+    fixture.git(&["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.git(&[
+        "merge",
+        "--no-ff",
+        "--no-gpg-sign",
+        "-qm",
+        "merge topic",
+        "topic",
+    ]);
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+    app.sync_preview();
+    let mut colored = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    colored.draw(|frame| app.draw(frame)).unwrap();
+    let main = colored.backend().to_string();
+    assert!(main.contains("* main") && main.contains("Commit graph"));
+    assert!(main.contains("merge topic") && main.contains("|\\"));
+    assert!(main.contains("origin/topic"));
+    let buffer = colored.backend().buffer();
+    for color in [ratatui::style::Color::Red, ratatui::style::Color::Green] {
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| { matches!(cell.symbol(), "|" | "/" | "\\") && cell.fg == color }),
+            "missing {color:?} graph lane"
+        );
+    }
+    let mut short = Terminal::new(TestBackend::new(80, 4)).unwrap();
+    short.draw(|frame| app.draw(frame)).unwrap();
+    assert!(short.backend().to_string().contains("merge topic"));
+    key(&mut app, KeyCode::PageDown);
+    short.draw(|frame| app.draw(frame)).unwrap();
+    assert!(!short.backend().to_string().contains("merge topic"));
+    key(&mut app, KeyCode::PageUp);
+    short.draw(|frame| app.draw(frame)).unwrap();
+    assert!(short.backend().to_string().contains("merge topic"));
+    for _ in 0..2 {
+        key(&mut app, KeyCode::Down);
+    }
+    app.sync_preview();
+    let mut wide = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    wide.draw(|frame| app.draw(frame)).unwrap();
+    let remote = wide.backend().to_string();
+    assert!(remote.contains(r"topic \u{1b}[31m"), "{remote}");
+    assert!(
+        remote.contains("2020-02-03 · Sindri Regression"),
+        "{remote}"
+    );
+    assert!(!remote.contains("merge topic"));
+    short.draw(|frame| app.draw(frame)).unwrap();
+    assert!(!short.backend().to_string().contains("2020-02-03"));
+    key(&mut app, KeyCode::PageDown);
+    short.draw(|frame| app.draw(frame)).unwrap();
+    assert!(short.backend().to_string().contains("2020-02-03"));
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('1'));
+    app.sync_preview();
+    assert!(!screen(&mut app).contains("Commit graph"));
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+}
+
+#[test]
+fn branches_tab_opens_selected_commit_details_and_returns_to_graph() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "original content\n");
+    fixture.commit_base();
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.write("base.txt", "updated content\n");
+    fixture.write("second\nfile.txt", "new tracked file\n");
+    fixture.git(&["add", "--", "base.txt", "second\nfile.txt"]);
+    fixture.git(&[
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "latest",
+        "-m",
+        "Full commit message body",
+    ]);
+    let mut app = App::new(&fixture.repo);
+    app.settings.stacked = false;
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Enter);
+    app.sync_preview();
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let graph = terminal.backend().to_string();
+    assert!(graph.contains("Commit graph") && !graph.contains("Commit details"));
+    assert!(!graph.contains('›'));
+    let highlight = ratatui::style::Modifier::BOLD;
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| { cell.symbol() == "*" && cell.modifier.contains(highlight) })
+    );
+    key(&mut app, KeyCode::Enter);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let latest = terminal.backend().to_string();
+    assert!(latest.contains("Commit details") && latest.contains("Full commit message body"));
+    assert!(
+        latest.contains("updated content") && latest.contains("Author:"),
+        "{latest}"
+    );
+    assert!(latest.contains(r"second\nfile.txt"));
+    assert!(
+        latest
+            .lines()
+            .any(|line| line.contains("Before") && line.contains("After"))
+    );
+    for (symbol, color) in [("-", app.theme.palette.red), ("+", app.theme.palette.green)] {
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|cell| { cell.symbol() == symbol && cell.fg == color })
+        );
+    }
+    app.settings.stacked = true;
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let stacked = terminal.backend().to_string();
+    let before = stacked
+        .lines()
+        .position(|line| line.contains("Before"))
+        .unwrap();
+    let after = stacked
+        .lines()
+        .position(|line| line.contains("After"))
+        .unwrap();
+    assert!(after > before);
+    key(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app).contains("Commit graph"));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let initial = terminal.backend().to_string();
+    assert!(initial.contains(base.trim()) && initial.contains("original content"));
+    assert!(!initial.contains("Full commit message body"));
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+}
+
+fn focus_commit_preview(app: &mut App, branch_row: usize) {
+    key(app, KeyCode::Char('1'));
+    key(app, KeyCode::Char('2'));
+    for _ in 0..branch_row {
+        key(app, KeyCode::Down);
+    }
+    key(app, KeyCode::Enter);
+    app.sync_preview();
+    assert!(screen(app).contains("Commit graph"));
+}
+
+#[test]
+fn branches_tab_commit_creates_branch_and_tags_without_switching() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.write("later.txt", "later\n");
+    fixture.commit_base();
+    let tip = fixture.git(&["rev-parse", "HEAD"]);
+    let mut app = App::new(&fixture.repo);
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('n'));
+    app.paste("from-preview");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["rev-parse", "refs/heads/from-preview"]), base);
+
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('t'));
+    key(&mut app, KeyCode::Enter);
+    app.paste("light");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["rev-parse", "refs/tags/light"]), base);
+
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('t'));
+    key(&mut app, KeyCode::Char('a'));
+    app.paste("note");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('A'));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    key(&mut app, KeyCode::Char('B'));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["cat-file", "-t", "refs/tags/note"]), "tag\n");
+    assert_eq!(fixture.git(&["rev-parse", "refs/tags/note^{commit}"]), base);
+    let tag = fixture.git(&["cat-file", "tag", "refs/tags/note"]);
+    assert_eq!(tag.split_once("\n\n").unwrap().1, "A\nB\n");
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), tip);
+
+    focus_commit_preview(&mut app, 0);
+    let graph = screen(&mut app);
+    assert!(
+        graph.contains("tag: light") && graph.contains("tag: note"),
+        "{graph}"
+    );
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    let details = screen(&mut app);
+    assert!(details.contains("Commit details"), "{details}");
+    assert!(
+        details.lines().any(|line| {
+            line.contains("Tags:") && line.contains("light") && line.contains("note")
+        }),
+        "{details}"
+    );
+}
+
+#[test]
+fn branches_tab_commit_deletes_only_the_selected_local_tag_after_confirmation() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    fixture.git(&["tag", "--no-sign", "keep"]);
+    fixture.write("later.txt", "later\n");
+    fixture.commit_base();
+    fixture.git(&["tag", "--no-sign", "remove"]);
+    let tip = fixture.git(&["rev-parse", "HEAD"]);
+    let mut app = App::new(&fixture.repo);
+    focus_commit_preview(&mut app, 0);
+
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["tag", "--list"]), "keep\nremove\n");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(fixture.git(&["tag", "--list"]), "keep\nremove\n");
+
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Enter);
+    screen(&mut app);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["tag", "--list"]), "keep\n");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn branches_tab_commit_checks_out_the_selected_commit_detached() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let base = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.write("later.txt", "later\n");
+    fixture.commit_base();
+    let tip = fixture.git(&["rev-parse", "HEAD"]);
+    let mut app = App::new(&fixture.repo);
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.sync.is_none(), "an unseen checkout confirmation ran");
+    let confirmation = screen(&mut app);
+    assert!(confirmation.contains("refs/heads/main"), "{confirmation}");
+    assert!(confirmation.contains(&base[..12]), "{confirmation}");
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), tip);
+    fixture.git(&["switch", "-qc", "same-tip"]);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.sync.is_none());
+    assert!(app.message.contains("HEAD changed"));
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "same-tip\n");
+    fixture.git(&["switch", "-q", "main"]);
+    key(&mut app, KeyCode::Char('s'));
+    screen(&mut app);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), base);
+    assert_eq!(fixture.git(&["rev-parse", "refs/heads/main"]), tip);
+    assert!(!fixture.repo.join("later.txt").exists());
+}
+
+#[test]
+fn branches_tab_commit_cherry_picks_and_reverts_from_another_branch() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.write("topic.txt", "from topic\n");
+    fixture.commit_base();
+    let topic = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.write("main.txt", "keep me\n");
+    fixture.commit_base();
+    let main = fixture.git(&["rev-parse", "HEAD"]);
+    let mut app = App::new(&fixture.repo);
+
+    focus_commit_preview(&mut app, 1);
+    key(&mut app, KeyCode::Char('C'));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), main);
+    screen(&mut app);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(app.message, "Cherry-pick complete");
+    assert_eq!(fixture.git(&["show", "HEAD:topic.txt"]), "from topic\n");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), main);
+
+    focus_commit_preview(&mut app, 1);
+    key(&mut app, KeyCode::Char('v'));
+    screen(&mut app);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(app.message, "Revert complete");
+    assert!(!fixture.repo.join("topic.txt").exists());
+    assert_eq!(fixture.git(&["show", "HEAD:main.txt"]), "keep me\n");
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    assert_eq!(fixture.git(&["rev-parse", "refs/heads/topic"]), topic);
+}
+
+#[test]
+fn branches_tab_commit_recovers_conflicts_with_confirmed_continue_or_abort() {
+    for abort in [false, true] {
+        let fixture = Fixture::new();
+        fixture.git(&["config", "core.editor", "true"]);
+        fixture.write("shared.txt", "base\n");
+        fixture.commit_base();
+        fixture.git(&["switch", "-qc", "topic"]);
+        fixture.write("shared.txt", "incoming\n");
+        fixture.commit_base();
+        let topic = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.git(&["switch", "-q", "main"]);
+        fixture.write("shared.txt", "current\n");
+        fixture.commit_base();
+        let main = fixture.git(&["rev-parse", "HEAD"]);
+        let mut app = App::new(&fixture.repo);
+        focus_commit_preview(&mut app, 1);
+        key(&mut app, KeyCode::Char('C'));
+        screen(&mut app);
+        key(&mut app, KeyCode::Enter);
+        await_sync(&mut app);
+        assert_eq!(fixture.git(&["rev-parse", "CHERRY_PICK_HEAD"]), topic);
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "UU shared.txt\n");
+
+        if !abort {
+            fixture.write("shared.txt", "resolved\n");
+            fixture.git(&["add", "shared.txt"]);
+        }
+        focus_commit_preview(&mut app, 0);
+        key(&mut app, KeyCode::Char('a'));
+        key(
+            &mut app,
+            if abort {
+                KeyCode::Char('a')
+            } else {
+                KeyCode::Enter
+            },
+        );
+        assert_eq!(fixture.git(&["rev-parse", "CHERRY_PICK_HEAD"]), topic);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), main);
+        screen(&mut app);
+        key(&mut app, KeyCode::Enter);
+        await_sync(&mut app);
+        assert!(!fixture.repo.join(".git/CHERRY_PICK_HEAD").exists());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+        if abort {
+            assert_eq!(fixture.git(&["rev-parse", "HEAD"]), main);
+            assert_eq!(
+                fs::read_to_string(fixture.repo.join("shared.txt")).unwrap(),
+                "current\n"
+            );
+        } else {
+            assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), main);
+            assert_eq!(fixture.git(&["show", "HEAD:shared.txt"]), "resolved\n");
+        }
+    }
+}
+
+#[test]
+fn branches_tab_commit_uses_the_explicit_second_merge_parent_for_replay() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.write("left.txt", "left\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-qc", "side", "main"]);
+    fixture.write("right.txt", "right\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-q", "topic"]);
+    fixture.git(&[
+        "merge",
+        "--no-ff",
+        "--no-gpg-sign",
+        "-qm",
+        "merge side",
+        "side",
+    ]);
+    fixture.git(&["switch", "-q", "main"]);
+    let mut app = App::new(&fixture.repo);
+
+    for (action, expected) in [('C', true), ('v', false)] {
+        let before = fixture.git(&["rev-parse", "HEAD"]);
+        focus_commit_preview(&mut app, 2);
+        key(&mut app, KeyCode::Char(action));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
+        screen(&mut app);
+        key(&mut app, KeyCode::Enter);
+        await_sync(&mut app);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), before);
+        assert_eq!(fixture.repo.join("left.txt").exists(), expected);
+        assert!(!fixture.repo.join("right.txt").exists());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+    }
+
+    let before = fixture.git(&["rev-parse", "HEAD"]);
+    focus_commit_preview(&mut app, 2);
+    key(&mut app, KeyCode::Char('c'));
+    screen(&mut app);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(picks_count(&mut app), 1);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
+
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Up);
+    paste_picks(&mut app);
+    assert!(screen(&mut app).contains("main"));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), before);
+    assert_eq!(fixture.git(&["show", "HEAD:left.txt"]), "left\n");
+    assert!(!fixture.repo.join("right.txt").exists());
+    assert_eq!(picks_count(&mut app), 0);
+}
+
+#[test]
+fn branches_tab_edits_the_queue_and_pastes_in_order_into_another_branch() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let main = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["branch", "target"]);
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.write("series.txt", "first\n");
+    fixture.commit("first pick");
+    fixture.write("series.txt", "second\n");
+    fixture.commit("second pick");
+    fixture.write("discarded.txt", "do not paste\n");
+    fixture.commit("discarded pick");
+    let topic = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["switch", "-q", "main"]);
+
+    let mut app = App::new(&fixture.repo);
+    focus_commit_preview(&mut app, 2);
+    assert_eq!(picks_count(&mut app), 0);
+    assert!(!app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    assert_eq!(picks_count(&mut app), 1);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(picks_count(&mut app), 0);
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("Commit details"));
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Char('c'));
+    assert_eq!(picks_count(&mut app), 3);
+
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Delete);
+    assert_eq!(picks_count(&mut app), 2);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), main);
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+
+    key(&mut app, KeyCode::Char('1'));
+    assert!(!screen(&mut app).contains("Picks"));
+    focus_commit_preview(&mut app, 2);
+    assert_eq!(picks_count(&mut app), 2);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Up);
+
+    let branches = screen(&mut app);
+    paste_picks(&mut app);
+    let confirm = screen(&mut app);
+    assert_ne!(confirm, branches);
+    assert!(confirm.contains("target"), "{confirm}");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(picks_count(&mut app), 2);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    assert_eq!(fixture.git(&["rev-parse", "target"]), main);
+
+    paste_picks(&mut app);
+    screen(&mut app);
+    fixture.git(&["update-ref", "refs/heads/target", topic.trim(), main.trim()]);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.sync.is_none());
+    assert!(app.message.contains("destination branch changed"));
+    assert_eq!(picks_count(&mut app), 2);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    fixture.git(&["update-ref", "refs/heads/target", main.trim(), topic.trim()]);
+    app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Char('p'));
+    assert!(screen(&mut app).contains("Fast-forward only"));
+    key(&mut app, KeyCode::Esc);
+
+    key(&mut app, KeyCode::Char('p'));
+    assert!(screen(&mut app).contains("target"));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "target\n");
+    assert_eq!(
+        fixture.git(&["log", "-2", "--reverse", "--format=%s"]),
+        "first pick\nsecond pick\n"
+    );
+    assert_eq!(fixture.git(&["show", "HEAD:series.txt"]), "second\n");
+    assert!(!fixture.repo.join("discarded.txt").exists());
+    assert_eq!(fixture.git(&["rev-parse", "main"]), main);
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), topic);
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+    assert_eq!(picks_count(&mut app), 0);
+}
+
+#[test]
+fn branches_tab_keeps_the_failed_and_unattempted_picks_until_they_succeed() {
+    let fixture = Fixture::new();
+    fixture.git(&["config", "core.editor", "true"]);
+    fixture.write("shared.txt", "base\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.write("first.txt", "applied before conflict\n");
+    fixture.commit("first pick");
+    fixture.write("shared.txt", "incoming\n");
+    fixture.commit("conflicting pick");
+    let conflict = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.write("last.txt", "applied after recovery\n");
+    fixture.commit("last pick");
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.write("shared.txt", "current\n");
+    fixture.commit_base();
+
+    let mut app = App::new(&fixture.repo);
+    focus_commit_preview(&mut app, 1);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    for _ in 0..2 {
+        key(&mut app, KeyCode::Char('c'));
+        key(&mut app, KeyCode::Up);
+    }
+    key(&mut app, KeyCode::Char('c'));
+    assert_eq!(picks_count(&mut app), 3);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Up);
+
+    paste_picks(&mut app);
+    assert!(screen(&mut app).contains("main"));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(fixture.git(&["log", "-1", "--format=%s"]), "first pick\n");
+    assert_eq!(fixture.git(&["rev-parse", "CHERRY_PICK_HEAD"]), conflict);
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "UU shared.txt\n");
+    assert!(!fixture.repo.join("last.txt").exists());
+    assert_eq!(picks_count(&mut app), 2);
+
+    fixture.write("shared.txt", "resolved\n");
+    fixture.git(&["add", "shared.txt"]);
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Char('a'));
+    key(&mut app, KeyCode::Enter);
+    screen(&mut app);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert!(!fixture.repo.join(".git/CHERRY_PICK_HEAD").exists());
+    assert_eq!(fixture.git(&["show", "HEAD:shared.txt"]), "resolved\n");
+    assert_eq!(picks_count(&mut app), 1);
+
+    focus_commit_preview(&mut app, 0);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Char('p'));
+    assert!(screen(&mut app).contains("main"));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(
+        fixture.git(&["log", "-3", "--reverse", "--format=%s"]),
+        "first pick\nconflicting pick\nlast pick\n"
+    );
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+    assert_eq!(picks_count(&mut app), 0);
+}
+
+fn paste_picks(app: &mut App) {
+    app.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+}
+
+fn picks_count(app: &mut App) -> usize {
+    let rendered = screen(app);
+    rendered
+        .lines()
+        .filter_map(|line| line.split_once("Picks"))
+        .find_map(|(_, title)| {
+            title
+                .split('┐')
+                .next()?
+                .split(|ch: char| !ch.is_ascii_digit())
+                .find_map(|digits| digits.parse().ok())
+        })
+        .unwrap_or_else(|| panic!("missing Picks count:\n{rendered}"))
+}
+
+#[test]
+fn branches_tab_commit_reset_cancel_preserves_layers_and_modes_reset_only_their_layers() {
+    for mixed in [false, true] {
+        let fixture = Fixture::new();
+        fixture.write("tracked.txt", "base\n");
+        fixture.commit_base();
+        let base = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.write("tracked.txt", "tip\n");
+        fixture.commit_base();
+        let tip = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.write("tracked.txt", "staged\n");
+        fixture.git(&["add", "tracked.txt"]);
+        fixture.write("tracked.txt", "working\n");
+        let mut app = App::new(&fixture.repo);
+        focus_commit_preview(&mut app, 0);
+        key(&mut app, KeyCode::Down);
+        let mode = if mixed {
+            KeyCode::Char('m')
+        } else {
+            KeyCode::Enter
+        };
+
+        key(&mut app, KeyCode::Char('R'));
+        key(&mut app, mode);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), tip);
+        assert_eq!(fixture.git(&["show", ":tracked.txt"]), "staged\n");
+        assert_eq!(
+            fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+            "working\n"
+        );
+
+        key(&mut app, KeyCode::Char('R'));
+        key(&mut app, mode);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), tip);
+        screen(&mut app);
+        key(&mut app, KeyCode::Enter);
+        await_sync(&mut app);
+        assert_eq!(fixture.git(&["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(
+            fixture.git(&["show", ":tracked.txt"]),
+            if mixed { "base\n" } else { "staged\n" }
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+            "working\n"
+        );
+    }
+}
+
+#[test]
+fn branches_tab_commit_preview_only_bindings_leave_the_branch_list_usable() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+    app.sync_preview();
+    let branches = screen(&mut app);
+    for binding in ['c', 'v', 't', 'a'] {
+        key(&mut app, KeyCode::Char(binding));
+        assert_eq!(screen(&mut app), branches, "branch list binding {binding}");
+    }
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("Commit details"));
+}
+
+#[test]
+fn branches_tab_manages_local_branches_and_upstream() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+
+    key(&mut app, KeyCode::Char('n'));
+    assert!(screen(&mut app).contains("Create a branch from main"));
+    app.paste("topic");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    assert_eq!(
+        fixture.git(&["rev-parse", "topic"]),
+        fixture.git(&["rev-parse", "main"])
+    );
+
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('r'));
+    app.paste("renamed");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        fixture.git(&["branch", "--list", "--format=%(refname:short)"]),
+        "main\nrenamed\n"
+    );
+
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('u'));
+    assert!(screen(&mut app).contains("upstream for renamed"));
+    app.paste("nonexistent");
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("No matching upstream branches"));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('u'));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        fixture.git(&["rev-parse", "--symbolic-full-name", "renamed@{upstream}"]),
+        "refs/heads/main\n"
+    );
+    key(&mut app, KeyCode::Char('u'));
+    key(&mut app, KeyCode::Delete);
+    assert_eq!(
+        fixture.git(&["for-each-ref", "--format=%(upstream)", "refs/heads/renamed"]),
+        "\n"
+    );
+
+    key(&mut app, KeyCode::Char('s'));
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "renamed\n");
+    key(&mut app, KeyCode::Char('b'));
+    app.paste("main");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('d'));
+    assert!(screen(&mut app).contains("Delete local branch renamed"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(
+        fixture.git(&["branch", "--list", "--format=%(refname:short)", "renamed"]),
+        "renamed\n"
+    );
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Enter);
+    assert!(fixture.git(&["branch", "--list", "renamed"]).is_empty());
+}
+
+#[test]
+fn branches_tab_confirms_merge_and_rebase_and_refuses_unmerged_delete() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_base();
+    fixture.git(&["switch", "-qc", "topic"]);
+    fixture.write("topic.txt", "topic\n");
+    fixture.git(&["add", "topic.txt"]);
+    fixture.git(&["commit", "--no-gpg-sign", "-qm", "topic commit"]);
+    let topic = fixture.git(&["rev-parse", "topic"]);
+    fixture.git(&["switch", "-q", "main"]);
+    fixture.write("main.txt", "main\n");
+    fixture.git(&["add", "main.txt"]);
+    fixture.git(&["commit", "--no-gpg-sign", "-qm", "main commit"]);
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Char('j'));
+
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), topic);
+    assert!(app.message.contains("not fully merged"));
+
+    let main = fixture.git(&["rev-parse", "main"]);
+    key(&mut app, KeyCode::Char('m'));
+    assert!(screen(&mut app).contains("Merge topic into refs/heads/main"));
+    assert_eq!(fixture.git(&["rev-parse", "main"]), main);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('m'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(app.message, "Merge complete");
+    fixture.git(&["merge-base", "--is-ancestor", "topic", "main"]);
+
+    fixture.git(&["config", "rebase.updateRefs", "true"]);
+    key(&mut app, KeyCode::Char('s'));
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "topic\n");
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Char('R'));
+    assert!(screen(&mut app).contains("Rebase refs/heads/topic onto main"));
+    fixture.write("dirty.txt", "leave unchanged\n");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.message.contains("Commit or stash"));
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), topic);
+    fixture.git(&["add", "dirty.txt"]);
+    fixture.git(&["commit", "--no-gpg-sign", "-qm", "topic-only commit"]);
+    fixture.git(&["branch", "marker", "topic"]);
+    let original_tip = fixture.git(&["rev-parse", "topic"]);
+    app.refresh();
+    key(&mut app, KeyCode::Char('R'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(app.message, "Rebase complete");
+    fixture.git(&["merge-base", "--is-ancestor", "main", "topic"]);
+    assert_ne!(fixture.git(&["rev-parse", "topic"]), original_tip);
+    assert_eq!(fixture.git(&["rev-parse", "marker"]), original_tip);
+}
+
+#[test]
+fn branches_tab_sync_targets_checked_out_branch_not_selection() {
+    let fixture = Fixture::new();
+    fixture.git(&["commit", "--no-gpg-sign", "--allow-empty", "-qm", "root"]);
+    let remote = fixture.root.join("remote.git");
+    fixture.git(&[
+        "init",
+        "--bare",
+        "-q",
+        "-b",
+        "main",
+        remote.to_str().unwrap(),
+    ]);
+    fixture.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    fixture.git(&["branch", "topic"]);
+    fixture.git(&[
+        "config",
+        "remote.origin.push",
+        "refs/heads/topic:refs/heads/unexpected",
+    ]);
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('P'));
+    assert!(!screen(&mut app).contains("Force with lease"));
+    key(&mut app, KeyCode::Char('u'));
+    assert!(screen(&mut app).contains("Push refs/heads/main to origin:refs/heads/main"));
+    assert!(git(&remote, &["for-each-ref", "refs/heads"]).is_empty());
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(
+        git(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/main\n"
+    );
+    assert_eq!(
+        fixture.git(&["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/main\n"
+    );
+
+    fixture.git(&["switch", "-q", "topic"]);
+    fixture.git(&[
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-qm",
+        "remote commit",
+    ]);
+    fixture.git(&[
+        "push",
+        "--quiet",
+        "origin",
+        "topic:main",
+        "topic:remote-topic",
+    ]);
+    fixture.git(&["switch", "-q", "main"]);
+    app.refresh();
+    key(&mut app, KeyCode::Char('f'));
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert!(screen(&mut app).contains("origin/remote-topic"));
+    let before = fixture.git(&["rev-parse", "main"]);
+    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("Pull origin:refs/heads/main into refs/heads/main"));
+    assert_eq!(fixture.git(&["rev-parse", "main"]), before);
+    key(&mut app, KeyCode::Enter);
+    await_sync(&mut app);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s"]),
+        "remote commit\n"
+    );
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
+
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('s'));
+    assert_eq!(fixture.git(&["branch", "--show-current"]), "remote-topic\n");
+    assert_eq!(
+        fixture.git(&["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/remote-topic\n"
+    );
+}
+
+#[test]
+fn branches_tab_moves_highlight_before_scrolling_at_either_edge() {
+    let fixture = Fixture::new();
+    for subject in ["oldest", "older", "newer", "newest"] {
+        fixture.git(&["commit", "--no-gpg-sign", "--allow-empty", "-qm", subject]);
+    }
+    let mut app = App::new(&fixture.repo);
+    let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
+    let accent = app.theme.palette.accent;
+    key(&mut app, KeyCode::Char('2'));
+    key(&mut app, KeyCode::Enter);
+    app.sync_preview();
+    for (movement, top, selected_row) in [
+        (None, "newest", 2),
+        (Some('j'), "newest", 3),
+        (Some('j'), "newest", 4),
+        (Some('j'), "newer", 4),
+        (Some('k'), "newer", 3),
+        (Some('k'), "newer", 2),
+        (Some('k'), "newest", 2),
+    ] {
+        if let Some(ch) = movement {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let top_row: String = buffer.content[2 * 120..3 * 120]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(top_row.contains(top), "{top_row}");
+        assert_eq!(buffer[(28, selected_row)].bg, accent);
+        assert_eq!(buffer[(118, selected_row)].bg, accent);
+    }
+}
+
+#[test]
+fn branches_tab_handles_unborn_and_detached_head() {
+    let fixture = Fixture::new();
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+    app.sync_preview();
+    let empty = screen(&mut app);
+    assert!(empty.contains("No branches.") && empty.contains("No commits to show."));
+
+    fixture.git(&["commit", "--no-gpg-sign", "--allow-empty", "-qm", "base"]);
+    fixture.git(&["switch", "-q", "--detach"]);
+    fixture.git(&[
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-qm",
+        "detached commit",
+    ]);
+    app.refresh();
+    app.sync_preview();
+    let detached = screen(&mut app);
+    assert!(detached.contains("* Detached HEAD") && detached.contains("detached commit"));
+}
+
 fn prefix_force(app: &mut App) {
     app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
     key(app, KeyCode::Char('f'));
@@ -570,8 +1537,12 @@ impl Fixture {
     }
 
     fn commit_base(&self) {
+        self.commit("base");
+    }
+
+    fn commit(&self, subject: &str) {
         self.git(&["add", "--", "."]);
-        self.git(&["commit", "--no-gpg-sign", "-qm", "base"]);
+        self.git(&["commit", "--no-gpg-sign", "-qm", subject]);
     }
 }
 

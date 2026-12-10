@@ -1,9 +1,11 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
+    sync::mpsc::Receiver,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -22,7 +24,10 @@ use crate::{
     config::Settings,
     desktop::{self, Palette, Theme},
     preview::Preview,
-    workspace::{self, Action, Branch, Change, Layer, Status, SyncAction, Workspace, path_label},
+    workspace::{
+        self, Action, Branch, BranchSyncTarget, Change, CherryPick, CommitAction, CommitHead,
+        Layer, Replay, ReplayState, Status, SyncAction, Workspace, path_label,
+    },
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +121,7 @@ struct Picker {
     query: String,
     cursor: usize,
     create: bool,
+    upstream_for: Option<Branch>,
 }
 
 impl Picker {
@@ -126,6 +132,7 @@ impl Picker {
             query: String::new(),
             cursor: 0,
             create: false,
+            upstream_for: None,
         };
         picker.filter();
         picker
@@ -133,7 +140,7 @@ impl Picker {
 
     fn filter(&mut self) {
         let exact = self.branches.iter().any(|branch| branch.name == self.query);
-        self.create = !self.query.trim().is_empty() && !exact;
+        self.create = self.upstream_for.is_none() && !self.query.trim().is_empty() && !exact;
         let mut ranked: Vec<_> = self
             .branches
             .iter()
@@ -181,6 +188,71 @@ fn rank(name: &str, query: &str) -> Option<(u8, usize)> {
 }
 
 const DIRECT_BINDINGS: &[(&str, &str)] = &[
+    ("1", "Show the Changes tab"),
+    ("2", "Show the Branches and commit graph tab"),
+    ("j/k / ↑↓", "Select a branch to preview its commits"),
+    ("PgDn / PgUp / Ctrl+D / Ctrl+U", "Scroll the commit graph"),
+    (
+        "Enter / Tab / →",
+        "Focus the commit graph from the branches list",
+    ),
+    ("Enter", "Open details from the focused commit graph"),
+    (
+        "Ctrl+C / y / c",
+        "Commit preview: toggle the selected commit in Picks",
+    ),
+    (
+        "C",
+        "Commit preview: immediately cherry-pick the selected commit",
+    ),
+    (
+        "Tab / Shift+Tab",
+        "Branches: cycle focus between branch list, graph, and Picks",
+    ),
+    ("Delete / d", "Picks: remove the selected queued commit"),
+    (
+        "Ctrl+V / p",
+        "Branches and Picks: paste queued commits into the selected local branch",
+    ),
+    ("v", "Commit preview: revert the selected commit"),
+    (
+        "s",
+        "Commit preview: check out the selected commit (detached HEAD)",
+    ),
+    (
+        "n",
+        "Commit preview: create a branch at the selected commit",
+    ),
+    ("t", "Commit preview: create a lightweight or annotated tag"),
+    (
+        "d",
+        "Commit preview: delete a local tag from the selected commit",
+    ),
+    ("Y", "Commit preview: copy the full commit hash"),
+    (
+        "a",
+        "Commit preview: continue or abort a cherry-pick or revert",
+    ),
+    (
+        "R",
+        "Commit preview: soft or mixed reset to the selected commit",
+    ),
+    ("s", "Branches: switch to the selected branch"),
+    ("n", "Branches: create a branch from the selection"),
+    ("r", "Branches: rename the selected local branch"),
+    ("d", "Branches: delete the selected merged local branch"),
+    (
+        "u",
+        "Branches: set or unset the selected local branch's upstream",
+    ),
+    (
+        "m",
+        "Branches: merge the selected branch into the checked-out branch",
+    ),
+    (
+        "R",
+        "Branches: rebase the checked-out branch onto the selection",
+    ),
     ("j/k / ↑↓", "Move through the tree"),
     ("h / ←", "Fold or move to the parent"),
     ("l / Enter", "Open a tree item or focus the diff"),
@@ -213,6 +285,7 @@ const PREFIX_BINDINGS: &[(&str, &str)] = &[
     ("T", "Toggle transparency"),
     ("y", "Copy path"),
     ("r", "Refresh changes"),
+    ("p", "Open Pull options from the branch list"),
     ("?", "Search keybindings"),
 ];
 
@@ -329,6 +402,285 @@ const COMMIT_OPTIONS: &[SyncOption] = &[
     SyncOption::new(KeyCode::Char('s'), "Sign off commit", &["--signoff"]),
 ];
 
+const BRANCH_PUSH_OPTIONS: &[SyncOption] = &[
+    SyncOption::new(KeyCode::Enter, "Push checked-out branch", &[]),
+    SyncOption::new(
+        KeyCode::Char('u'),
+        "Push and set upstream",
+        &["--set-upstream"],
+    ),
+    SyncOption::new(KeyCode::Char('a'), "Push atomically", &["--atomic"]),
+];
+
+enum BranchOperation {
+    Delete(Branch),
+    Integrate {
+        selected: Branch,
+        current: String,
+        rebase: bool,
+    },
+    Sync(SyncAction, BranchSyncTarget, &'static SyncOption),
+}
+
+impl BranchOperation {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Delete(_) => "Delete branch",
+            Self::Integrate { rebase: true, .. } => "Rebase",
+            Self::Integrate { .. } => "Merge",
+            Self::Sync(action, ..) => action.label(),
+        }
+    }
+
+    fn question(&self) -> String {
+        match self {
+            Self::Delete(branch) => format!(
+                "Delete local branch {} if fully merged?",
+                branch.display_name()
+            ),
+            Self::Integrate {
+                selected,
+                current,
+                rebase,
+            } => {
+                let current = workspace::label(current.as_bytes());
+                let selected = selected.display_name();
+                if *rebase {
+                    format!("Rebase {current} onto {selected}? This can rewrite local commits.")
+                } else {
+                    format!("Merge {selected} into {current}?")
+                }
+            }
+            Self::Sync(action, target, option) => {
+                format!("{} · {}", target.description(*action), option.label)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CommitName {
+    Branch,
+    Tag { annotated: bool },
+}
+
+enum MainlineAction {
+    Replay(Replay, CommitHead),
+    Queue(String),
+}
+
+enum CommitChoice {
+    Mainline {
+        action: MainlineAction,
+        oid: String,
+        parents: Vec<String>,
+    },
+    DeleteTag {
+        oid: String,
+        tags: Vec<OsString>,
+    },
+}
+
+impl CommitChoice {
+    fn len(&self) -> usize {
+        match self {
+            Self::Mainline { parents, .. } => parents.len(),
+            Self::DeleteTag { tags, .. } => tags.len(),
+        }
+    }
+
+    fn item(&self, index: usize) -> String {
+        match self {
+            Self::Mainline { parents, .. } => format!(" Parent {} · {}", index + 1, parents[index]),
+            Self::DeleteTag { tags, .. } => {
+                format!(" {}", workspace::label(tags[index].as_encoded_bytes()))
+            }
+        }
+    }
+}
+
+enum CommitConfirmation {
+    Action {
+        action: CommitAction,
+        head: CommitHead,
+        oid: String,
+        parent: Option<String>,
+    },
+    DeleteTag {
+        oid: String,
+        tag: OsString,
+    },
+    Recovery {
+        head: CommitHead,
+        replay: ReplayState,
+        abort: bool,
+    },
+    PastePicks {
+        destination: Branch,
+        tip: String,
+        from: CommitHead,
+        count: usize,
+    },
+}
+
+impl CommitConfirmation {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Action { action, .. } => action.label(),
+            Self::DeleteTag { .. } => "Delete local tag",
+            Self::Recovery { abort: true, .. } => "Abort replay",
+            Self::Recovery { .. } => "Continue replay",
+            Self::PastePicks { .. } => "Paste picks",
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Action {
+                action,
+                head,
+                oid,
+                parent,
+            } => {
+                let head = head.display();
+                match action {
+                    CommitAction::Replay(replay, mainline) => {
+                        let detail = match (mainline, parent) {
+                            (Some(number), Some(parent)) => {
+                                format!("\nMainline parent {number}:\n{parent}")
+                            }
+                            _ => String::new(),
+                        };
+                        format!("{} this commit onto {head}?\n{oid}{detail}", replay.label())
+                    }
+                    CommitAction::Checkout => {
+                        format!("Check out this commit from {head}?\n{oid}\nHEAD will be detached.")
+                    }
+                    CommitAction::Reset { mixed } => {
+                        let effect = if *mixed {
+                            "Resets the index; working files stay unchanged."
+                        } else {
+                            "Keeps the index and working files unchanged."
+                        };
+                        format!("Move {head} to this commit?\n{oid}\n{effect}")
+                    }
+                }
+            }
+            Self::DeleteTag { oid, tag } => {
+                let tag = workspace::label(tag.as_encoded_bytes());
+                format!(
+                    "Delete local tag {tag}, which points to:\n{oid}\nNo remote tag is changed."
+                )
+            }
+            Self::Recovery {
+                head,
+                replay,
+                abort,
+            } => {
+                let verb = if *abort { "Abort" } else { "Continue" };
+                let label = replay.kind.label();
+                let head = head.display();
+                let oid = &replay.oid;
+                let suffix = if *abort {
+                    "\nGit restores the pre-operation state, discarding conflict resolutions."
+                } else {
+                    "\nResolve and stage any conflicts before continuing."
+                };
+                format!("{verb} {label} on {head}?\n{oid}{suffix}")
+            }
+            Self::PastePicks {
+                destination,
+                tip,
+                from,
+                count,
+            } => {
+                let branch = destination.display_name();
+                let action = if from.reference.as_deref() == Some(destination.reference()) {
+                    format!("Paste {count} queued commit(s) onto {branch}")
+                } else {
+                    format!("Switch to {branch} and paste {count} queued commit(s)")
+                };
+                format!(
+                    "{action} in Picks order?\nTarget tip: {tip}\nStops on the first failure; unapplied picks remain queued."
+                )
+            }
+        }
+    }
+}
+
+enum CommitDialog {
+    Confirm {
+        operation: CommitConfirmation,
+        visible: Cell<bool>,
+    },
+    Pick(CommitChoice, usize),
+    Name {
+        oid: String,
+        kind: CommitName,
+        input: String,
+    },
+    TagType(String),
+    TagMessage {
+        oid: String,
+        tag: String,
+        input: String,
+    },
+    Reset {
+        oid: String,
+        head: CommitHead,
+    },
+    Recovery {
+        head: CommitHead,
+        replay: ReplayState,
+    },
+}
+
+impl CommitDialog {
+    fn confirm(operation: CommitConfirmation) -> Self {
+        Self::Confirm {
+            operation,
+            visible: Cell::new(false),
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Confirm { operation, .. } => operation.title(),
+            Self::Pick(CommitChoice::Mainline { .. }, _) => "Choose mainline parent",
+            Self::Pick(CommitChoice::DeleteTag { .. }, _) => "Choose local tag to delete",
+            Self::Name {
+                kind: CommitName::Branch,
+                ..
+            } => "Create branch at commit",
+            Self::Name { .. } | Self::TagType(_) => "Create tag",
+            Self::TagMessage { .. } => "Annotated tag message",
+            Self::Reset { .. } => "Reset checked-out branch",
+            Self::Recovery { .. } => "Recover cherry-pick or revert",
+        }
+    }
+
+    fn help(&self) -> &'static str {
+        match self {
+            Self::Confirm { .. } => " Enter Confirm · Esc Cancel ",
+            Self::Pick(..) => " ↑↓ / jk Move · Enter Select · Esc Cancel ",
+            Self::Name { .. } => " Enter Save · Esc Cancel ",
+            Self::TagMessage { .. } => " Enter Save · Alt+Enter New line · Esc Cancel ",
+            Self::TagType(_) | Self::Reset { .. } | Self::Recovery { .. } => {
+                " Choose a key · Esc Cancel "
+            }
+        }
+    }
+
+    fn height(&self) -> u16 {
+        match self {
+            Self::Confirm { .. } => 14,
+            Self::Pick(choice, _) => (choice.len().clamp(1, 10) + 2) as u16,
+            Self::TagMessage { .. } => 8,
+            _ => 6,
+        }
+    }
+}
+
 enum Dialog {
     Confirm {
         action: Action,
@@ -340,8 +692,185 @@ enum Dialog {
     SyncOptions(SyncAction),
     Push(&'static SyncOption),
     Branch(Picker),
+    BranchName {
+        source: Branch,
+        rename: bool,
+        input: String,
+    },
+    BranchConfirm(BranchOperation),
+    CommitPreview(CommitDialog),
     WhichKey,
     Keybinds(KeybindSearch),
+}
+
+fn graph_line(raw: &[u8]) -> GraphRow {
+    let mut fields = raw.splitn(6, |&byte| byte == 0);
+    let mut lane = fields
+        .next()
+        .unwrap_or_default()
+        .split(|&byte| byte == 0x1b);
+    let mut line = Line::raw(workspace::label(lane.next().unwrap_or_default()));
+    // Decode only Git's configured lane colors; commit metadata is always treated as text.
+    let colors = [
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::LightBlue,
+        Color::Magenta,
+        Color::Cyan,
+    ];
+    for part in lane {
+        match part {
+            [b'[', b'3', index @ b'1'..=b'6', b'm', text @ ..] => {
+                line.push_span(Span::styled(
+                    workspace::label(text),
+                    colors[(index - b'1') as usize],
+                ));
+            }
+            [b'[', b'm', text @ ..] | [b'[', b'0', b'm', text @ ..] => {
+                line.push_span(Span::raw(workspace::label(text)));
+            }
+            _ => {
+                line.push_span(Span::raw(r"\u{1b}"));
+                line.push_span(Span::raw(workspace::label(part)));
+            }
+        }
+    }
+    let oid = fields.next().map(workspace::label);
+    if let (Some(hash), Some(refs), Some(subject)) = (fields.next(), fields.next(), fields.next()) {
+        line.push_span(Span::styled(workspace::label(hash), Color::Yellow));
+        if !refs.is_empty() {
+            line.push_span(Span::styled(workspace::label(refs), Color::Cyan));
+        }
+        line.push_span(Span::raw(" "));
+        line.push_span(Span::raw(workspace::label(subject)));
+        if let Some(metadata) = fields.next() {
+            line.push_span(Span::styled(workspace::label(metadata), Modifier::DIM));
+        }
+    }
+    GraphRow {
+        oid,
+        paragraph: Paragraph::new(line).wrap(Wrap { trim: false }),
+        start: 0,
+    }
+}
+
+struct GraphRow {
+    oid: Option<String>,
+    paragraph: Paragraph<'static>,
+    start: usize,
+}
+
+struct CommitDetails {
+    paragraph: Paragraph<'static>,
+    diff: Preview,
+    scroll: usize,
+    max_scroll: usize,
+}
+
+#[derive(Default)]
+struct History {
+    branches: Vec<Branch>,
+    cursor: usize,
+    loaded: Option<usize>,
+    graph: Vec<GraphRow>,
+    graph_focused: bool,
+    picks_focused: bool,
+    selected_commit: Option<usize>,
+    details: Option<CommitDetails>,
+    scroll: usize,
+    height: usize,
+    graph_width: u16,
+    graph_rows: usize,
+}
+
+impl History {
+    fn active_commit(&self) -> Option<usize> {
+        self.selected_commit.or_else(|| {
+            let first = self
+                .graph
+                .partition_point(|row| row.start <= self.scroll)
+                .saturating_sub(1);
+            if self.graph_width == 0 {
+                return self.graph.iter().position(|row| row.oid.is_some());
+            }
+            self.graph[first..]
+                .iter()
+                .position(|row| row.oid.is_some())
+                .map(|index| index + first)
+                .or_else(|| {
+                    self.graph[..first]
+                        .iter()
+                        .rposition(|row| row.oid.is_some())
+                })
+        })
+    }
+
+    fn move_commit(&mut self, down: bool) {
+        let Some(current) = self.active_commit() else {
+            return;
+        };
+        let next = if down {
+            self.graph[current + 1..]
+                .iter()
+                .position(|row| row.oid.is_some())
+                .map(|index| index + current + 1)
+        } else {
+            self.graph[..current]
+                .iter()
+                .rposition(|row| row.oid.is_some())
+        };
+        if next.is_some() {
+            self.selected_commit = next;
+        }
+    }
+}
+
+struct Pick {
+    commit: CherryPick,
+    subject: String,
+}
+
+struct PendingPick {
+    head: CommitHead,
+    oid: String,
+}
+
+enum PickJob {
+    Paste {
+        applied: Receiver<()>,
+        destination: Branch,
+    },
+    Recovery {
+        oid: String,
+        abort: bool,
+    },
+}
+
+#[derive(Default)]
+struct Picks {
+    entries: Vec<Pick>,
+    cursor: usize,
+    pending: Option<PendingPick>,
+    job: Option<PickJob>,
+}
+
+impl Picks {
+    fn remove(&mut self, index: usize) {
+        let removed = self.entries.remove(index);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pick| pick.oid == removed.commit.oid)
+        {
+            self.pending = None;
+        }
+        self.clamp_cursor();
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+    }
 }
 
 struct App {
@@ -354,6 +883,8 @@ struct App {
     toggled: BTreeSet<Node>,
     marks: BTreeSet<Node>,
     preview: Option<(Node, Preview)>,
+    history: Option<History>,
+    picks: Picks,
     preview_scroll: usize,
     preview_height: usize,
     /// Selected hunk while the preview has focus.
@@ -363,7 +894,7 @@ struct App {
     stale: bool,
     settings: Settings,
     dialog: Option<Dialog>,
-    sync: Option<(SyncAction, JoinHandle<io::Result<()>>)>,
+    sync: Option<(&'static str, JoinHandle<io::Result<()>>)>,
     message: String,
     theme: Theme,
 }
@@ -439,6 +970,8 @@ impl App {
             toggled: BTreeSet::new(),
             marks: BTreeSet::new(),
             preview: None,
+            history: None,
+            picks: Picks::default(),
             preview_scroll: 0,
             preview_height: 1,
             hunk: 0,
@@ -474,6 +1007,47 @@ impl App {
             }
         }
         self.rebuild();
+        self.refresh_history();
+    }
+
+    fn refresh_history(&mut self) {
+        let (Some(history), Some(workspace)) = (&mut self.history, &self.workspace) else {
+            return;
+        };
+        let mut branches = match workspace.branches() {
+            Ok(branches) => branches,
+            Err(error) => {
+                self.message = error.to_string();
+                history.branches.clear();
+                history.graph.clear();
+                history.cursor = 0;
+                history.loaded = None;
+                return;
+            }
+        };
+        if !branches
+            .iter()
+            .any(|branch| branch.is_current(&self.status))
+            && let Some(detached) = self.status.detached_branch()
+        {
+            branches.insert(0, detached);
+        }
+        history.cursor = history
+            .branches
+            .get(history.cursor)
+            .and_then(|selected| {
+                branches.iter().position(|branch| {
+                    branch.name == selected.name && branch.remote() == selected.remote()
+                })
+            })
+            .or_else(|| {
+                branches
+                    .iter()
+                    .position(|branch| branch.is_current(&self.status))
+            })
+            .unwrap_or(0);
+        history.branches = branches;
+        history.loaded = None;
     }
 
     fn open(&self, node: &Node) -> bool {
@@ -563,8 +1137,35 @@ impl App {
         self.refresh();
     }
 
-    /// Loads the diff of the focused file, folder or project when focus moved or the tree refreshed.
+    /// Loads the focused branch or diff once queued input has been handled.
     fn sync_preview(&mut self) {
+        if let Some(history) = &mut self.history {
+            if history.loaded != Some(history.cursor) {
+                history.loaded = Some(history.cursor);
+                history.scroll = 0;
+                history.selected_commit = None;
+                history.details = None;
+                history.graph_width = 0;
+                history.graph = match (&self.workspace, history.branches.get(history.cursor)) {
+                    (Some(workspace), Some(branch)) => match workspace.commit_graph(branch) {
+                        Ok(graph) => graph
+                            .strip_suffix(b"\n")
+                            .unwrap_or(&graph)
+                            .split(|&byte| byte == b'\n')
+                            .map(graph_line)
+                            .collect(),
+                        Err(error) => vec![GraphRow {
+                            oid: None,
+                            paragraph: Paragraph::new(format!("Could not load history: {error}"))
+                                .wrap(Wrap { trim: false }),
+                            start: 0,
+                        }],
+                    },
+                    _ => Vec::new(),
+                };
+            }
+            return;
+        }
         let focus = self.rows.get(self.cursor).map(|row| row.node.clone());
         let same = focus.is_some() && self.preview.as_ref().map(|(node, _)| node) == focus.as_ref();
         if same && !self.stale {
@@ -625,7 +1226,47 @@ impl App {
         }
     }
 
+    fn open_commit(&mut self) {
+        self.sync_preview();
+        let (Some(history), Some(workspace)) = (&mut self.history, &self.workspace) else {
+            return;
+        };
+        let Some(oid) = history
+            .active_commit()
+            .and_then(|index| history.graph[index].oid.as_deref())
+        else {
+            return;
+        };
+        let (text, patches) = workspace
+            .commit_details(oid)
+            .unwrap_or_else(|error| (format!("Could not load commit: {error}"), Vec::new()));
+        history.graph_focused = true;
+        history.details = Some(CommitDetails {
+            paragraph: Paragraph::new(text).wrap(Wrap { trim: false }),
+            diff: Preview::new(patches),
+            scroll: 0,
+            max_scroll: 0,
+        });
+    }
+
     fn scroll(&mut self, down: bool, amount: usize) {
+        if let Some(history) = &mut self.history {
+            if let Some(details) = &mut history.details {
+                details.scroll = if down {
+                    (details.scroll + amount).min(details.max_scroll)
+                } else {
+                    details.scroll.saturating_sub(amount)
+                };
+                return;
+            }
+            history.scroll = if down {
+                (history.scroll + amount).min(history.graph_rows.saturating_sub(history.height))
+            } else {
+                history.scroll.saturating_sub(amount)
+            };
+            history.selected_commit = None;
+            return;
+        }
         let Some((_, preview)) = &self.preview else {
             return;
         };
@@ -694,7 +1335,10 @@ impl App {
 
     fn paste(&mut self, text: &str) {
         match &mut self.dialog {
-            Some(Dialog::Commit(_, message)) => message.extend(
+            Some(
+                Dialog::Commit(_, message)
+                | Dialog::CommitPreview(CommitDialog::TagMessage { input: message, .. }),
+            ) => message.extend(
                 text.replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .chars()
@@ -705,6 +1349,12 @@ impl App {
                     .query
                     .extend(text.trim().chars().filter(|ch| !ch.is_control()));
                 picker.filter();
+            }
+            Some(
+                Dialog::BranchName { input, .. }
+                | Dialog::CommitPreview(CommitDialog::Name { input, .. }),
+            ) => {
+                input.extend(text.trim().chars().filter(|ch| !ch.is_control()));
             }
             Some(Dialog::Keybinds(search)) => {
                 search
@@ -726,7 +1376,7 @@ impl App {
             return;
         };
         match workspace.start_sync(action, option.args) {
-            Ok(job) => self.sync = Some((action, job)),
+            Ok(job) => self.sync = Some((action.label(), job)),
             Err(error) => self.message = format!("{} failed: {error}", action.label()),
         }
     }
@@ -735,19 +1385,640 @@ impl App {
         if !self.sync.as_ref().is_some_and(|(_, job)| job.is_finished()) {
             return false;
         }
-        let (action, job) = self.sync.take().expect("finished Git operation");
-        let label = action.label();
-        self.message = match job.join() {
-            Ok(Ok(())) => format!("{label} complete"),
+        let (label, job) = self.sync.take().expect("finished Git operation");
+        let result = job.join();
+        let success = matches!(result, Ok(Ok(())));
+        self.message = match result {
+            Ok(Ok(())) => {
+                if label == CommitAction::Checkout.label()
+                    && let Some(history) = &mut self.history
+                {
+                    history.branches.clear();
+                }
+                format!("{label} complete")
+            }
+            Ok(Err(error))
+                if matches!(label, "Cherry-pick" | "Revert")
+                    && self.workspace.as_ref().is_some_and(|workspace| {
+                        workspace
+                            .pending_replay()
+                            .is_ok_and(|replay| replay.is_some())
+                    }) =>
+            {
+                format!(
+                    "{label} stopped. Press a in the commit preview to continue or abort. {error}"
+                )
+            }
             Ok(Err(error)) => format!("{label} failed: {error}"),
             Err(_) => format!("{label} worker failed"),
         };
+        self.finish_pick_job(success);
         self.refresh();
         true
     }
 
+    fn finish_pick_job(&mut self, success: bool) {
+        match self.picks.job.take() {
+            Some(PickJob::Paste {
+                applied,
+                destination,
+            }) => {
+                let applied = applied.try_iter().count();
+                self.picks.entries.drain(..applied);
+                self.picks.pending = None;
+                if success {
+                    self.message = format!(
+                        "Pasted {applied} pick(s) onto {}",
+                        destination.display_name()
+                    );
+                } else {
+                    let remaining = self.picks.entries.len();
+                    if let (Some(workspace), Some(first)) =
+                        (&self.workspace, self.picks.entries.first())
+                        && let Ok(Some(replay)) = workspace.pending_replay()
+                        && replay.kind == Replay::CherryPick
+                        && replay.oid == first.commit.oid
+                        && let Ok(head) = workspace.commit_head()
+                        && head.reference.as_deref() == Some(destination.reference())
+                    {
+                        self.picks.pending = Some(PendingPick {
+                            head,
+                            oid: replay.oid,
+                        });
+                        self.message = format!(
+                            "Applied {applied}; {remaining} still queued. Press a in the commit preview to continue or abort. {}",
+                            self.message
+                        );
+                    } else {
+                        self.message = format!(
+                            "Applied {applied}; {remaining} still queued. {}",
+                            self.message
+                        );
+                    }
+                }
+            }
+            Some(PickJob::Recovery { oid, abort }) if success => {
+                self.picks.pending = None;
+                if !abort
+                    && let Some(index) = self
+                        .picks
+                        .entries
+                        .iter()
+                        .position(|pick| pick.commit.oid == oid)
+                {
+                    self.picks.remove(index);
+                }
+            }
+            _ => (),
+        }
+        self.picks.clamp_cursor();
+        if self.picks.entries.is_empty()
+            && let Some(history) = &mut self.history
+        {
+            history.picks_focused = false;
+        }
+    }
+
+    fn paste_picks_dialog(&mut self) {
+        let result = (|| -> io::Result<CommitConfirmation> {
+            if self.picks.entries.is_empty() {
+                return Err(io::Error::other(
+                    "No commits queued. Press Ctrl+C or y in the commit preview to pick one.",
+                ));
+            }
+            let (Some(workspace), Some(history)) = (&self.workspace, &self.history) else {
+                return Err(io::Error::other("No Git checkout."));
+            };
+            let branch = history
+                .branches
+                .get(history.cursor)
+                .filter(|branch| branch.local())
+                .ok_or_else(|| io::Error::other("Select a local destination branch."))?;
+            Ok(CommitConfirmation::PastePicks {
+                destination: branch.clone(),
+                tip: workspace.pick_destination_tip(branch)?,
+                from: workspace.commit_head()?,
+                count: self.picks.entries.len(),
+            })
+        })();
+        match result {
+            Ok(operation) => {
+                self.dialog = Some(Dialog::CommitPreview(CommitDialog::confirm(operation)))
+            }
+            Err(error) => self.message = error.to_string(),
+        }
+    }
+
+    fn add_pick(&mut self, oid: String, mainline: Option<usize>, subject: String) {
+        self.picks.entries.push(Pick {
+            commit: CherryPick { oid, mainline },
+            subject,
+        });
+        self.message = format!(
+            "Queued {} pick(s). Select a branch and press Ctrl+V to paste.",
+            self.picks.entries.len()
+        );
+    }
+
+    fn preview_command(&mut self, ch: char) -> io::Result<Option<CommitDialog>> {
+        self.sync_preview();
+        let Some(workspace) = &self.workspace else {
+            return Err(io::Error::other("No Git checkout."));
+        };
+        if ch == 'a' {
+            let replay = workspace
+                .pending_replay()?
+                .ok_or_else(|| io::Error::other("No cherry-pick or revert in progress."))?;
+            return Ok(Some(CommitDialog::Recovery {
+                head: workspace.commit_head()?,
+                replay,
+            }));
+        }
+        let oid = self
+            .history
+            .as_ref()
+            .and_then(|history| {
+                history
+                    .active_commit()
+                    .and_then(|index| history.graph[index].oid.as_deref())
+            })
+            .ok_or_else(|| io::Error::other("Select a commit first."))?;
+        let dialog = match ch {
+            'Y' => {
+                desktop::copy_text(oid)?;
+                self.message = format!("Copied {oid}");
+                return Ok(None);
+            }
+            'c' | 'y' => {
+                if let Some(index) = self
+                    .picks
+                    .entries
+                    .iter()
+                    .position(|pick| pick.commit.oid == oid)
+                {
+                    self.picks.remove(index);
+                    self.message = format!("Unpicked {oid}");
+                    return Ok(None);
+                }
+                let oid = oid.to_owned();
+                let (subject, parents) = workspace.pick_info(&oid)?;
+                if parents.len() > 1 {
+                    CommitDialog::Pick(
+                        CommitChoice::Mainline {
+                            action: MainlineAction::Queue(subject),
+                            oid,
+                            parents,
+                        },
+                        0,
+                    )
+                } else {
+                    self.add_pick(oid, None, subject);
+                    return Ok(None);
+                }
+            }
+            'C' | 'v' => {
+                let replay = if ch == 'C' {
+                    Replay::CherryPick
+                } else {
+                    Replay::Revert
+                };
+                let head = workspace.commit_head()?;
+                let parents = workspace.commit_parents(oid)?;
+                if parents.len() > 1 {
+                    CommitDialog::Pick(
+                        CommitChoice::Mainline {
+                            action: MainlineAction::Replay(replay, head),
+                            oid: oid.into(),
+                            parents,
+                        },
+                        0,
+                    )
+                } else {
+                    CommitDialog::confirm(CommitConfirmation::Action {
+                        action: CommitAction::Replay(replay, None),
+                        head,
+                        oid: oid.into(),
+                        parent: None,
+                    })
+                }
+            }
+            's' => CommitDialog::confirm(CommitConfirmation::Action {
+                action: CommitAction::Checkout,
+                head: workspace.commit_head()?,
+                oid: oid.into(),
+                parent: None,
+            }),
+            'R' => CommitDialog::Reset {
+                oid: oid.into(),
+                head: workspace.commit_head()?,
+            },
+            'n' => CommitDialog::Name {
+                oid: oid.into(),
+                kind: CommitName::Branch,
+                input: String::new(),
+            },
+            't' => CommitDialog::TagType(oid.into()),
+            'd' => {
+                let tags = workspace.commit_tags(oid)?;
+                if tags.is_empty() {
+                    return Err(io::Error::other("No local tags point to this commit."));
+                }
+                CommitDialog::Pick(
+                    CommitChoice::DeleteTag {
+                        oid: oid.into(),
+                        tags,
+                    },
+                    0,
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(dialog))
+    }
+
+    fn confirm_commit(&mut self, operation: &CommitConfirmation) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let (label, result) = match operation {
+            CommitConfirmation::Action {
+                action, head, oid, ..
+            } => (
+                action.label(),
+                workspace.start_commit_action(*action, oid, head),
+            ),
+            CommitConfirmation::Recovery {
+                head,
+                replay,
+                abort,
+            } => (
+                if *abort { "Abort" } else { "Continue" },
+                workspace.start_replay_recovery(replay, head, *abort),
+            ),
+            CommitConfirmation::DeleteTag { oid, tag } => {
+                match workspace.delete_commit_tag(oid, tag) {
+                    Ok(()) => {
+                        self.message =
+                            format!("Deleted tag {}", workspace::label(tag.as_encoded_bytes()));
+                        self.refresh_commit_refs(oid);
+                    }
+                    Err(error) => self.message = error.to_string(),
+                }
+                return;
+            }
+            CommitConfirmation::PastePicks {
+                destination,
+                tip,
+                from,
+                ..
+            } => {
+                let picks = self
+                    .picks
+                    .entries
+                    .iter()
+                    .map(|pick| pick.commit.clone())
+                    .collect();
+                match workspace.start_paste_picks(destination, tip, from, picks) {
+                    Ok((job, applied)) => {
+                        self.picks.job = Some(PickJob::Paste {
+                            applied,
+                            destination: destination.clone(),
+                        });
+                        self.sync = Some(("Paste picks", job));
+                    }
+                    Err(error) => self.message = format!("Paste picks failed: {error}"),
+                }
+                return;
+            }
+        };
+        match result {
+            Ok(job) => {
+                if let CommitConfirmation::Recovery {
+                    head,
+                    replay,
+                    abort,
+                } = operation
+                    && replay.kind == Replay::CherryPick
+                    && self
+                        .picks
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pick| pick.oid == replay.oid && pick.head == *head)
+                {
+                    self.picks.job = Some(PickJob::Recovery {
+                        oid: replay.oid.clone(),
+                        abort: *abort,
+                    });
+                }
+                self.sync = Some((label, job));
+            }
+            Err(error) => self.message = format!("{label} failed: {error}"),
+        }
+    }
+
+    fn refresh_commit_refs(&mut self, oid: &str) {
+        let reopen = self
+            .history
+            .as_ref()
+            .is_some_and(|history| history.details.is_some());
+        self.refresh();
+        self.sync_preview();
+        if let Some(history) = &mut self.history {
+            history.selected_commit = history
+                .graph
+                .iter()
+                .position(|row| row.oid.as_deref() == Some(oid));
+            if reopen && history.selected_commit.is_some() {
+                self.open_commit();
+            }
+        }
+    }
+
+    fn commit_dialog_key(&mut self, dialog: CommitDialog, key: KeyEvent) -> Option<Dialog> {
+        let press = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        let enter = press && key.code == KeyCode::Enter;
+        let dialog = match dialog {
+            CommitDialog::Confirm { operation, visible } if enter => {
+                if !visible.get() {
+                    self.message = "Show the full confirmation before continuing (resize the terminal if needed).".into();
+                    CommitDialog::Confirm { operation, visible }
+                } else {
+                    self.confirm_commit(&operation);
+                    return None;
+                }
+            }
+            CommitDialog::Pick(choice, cursor) if enter => {
+                let operation = match choice {
+                    CommitChoice::Mainline {
+                        action,
+                        oid,
+                        mut parents,
+                    } => match action {
+                        MainlineAction::Replay(replay, head) => CommitConfirmation::Action {
+                            action: CommitAction::Replay(replay, Some(cursor + 1)),
+                            head,
+                            oid,
+                            parent: Some(parents.swap_remove(cursor)),
+                        },
+                        MainlineAction::Queue(subject) => {
+                            self.add_pick(oid, Some(cursor + 1), subject);
+                            return None;
+                        }
+                    },
+                    CommitChoice::DeleteTag { oid, mut tags } => CommitConfirmation::DeleteTag {
+                        oid,
+                        tag: tags.swap_remove(cursor),
+                    },
+                };
+                CommitDialog::confirm(operation)
+            }
+            CommitDialog::Pick(choice, cursor) => {
+                let cursor = match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => (cursor + 1).min(choice.len() - 1),
+                    KeyCode::Char('k') | KeyCode::Up => cursor.saturating_sub(1),
+                    _ => cursor,
+                };
+                CommitDialog::Pick(choice, cursor)
+            }
+            CommitDialog::TagType(oid) if enter || (press && key.code == KeyCode::Char('a')) => {
+                CommitDialog::Name {
+                    oid,
+                    kind: CommitName::Tag { annotated: !enter },
+                    input: String::new(),
+                }
+            }
+            CommitDialog::Reset { oid, head }
+                if enter || (press && key.code == KeyCode::Char('m')) =>
+            {
+                CommitDialog::confirm(CommitConfirmation::Action {
+                    action: CommitAction::Reset { mixed: !enter },
+                    head,
+                    oid,
+                    parent: None,
+                })
+            }
+            CommitDialog::Recovery { head, replay }
+                if enter || (press && key.code == KeyCode::Char('a')) =>
+            {
+                CommitDialog::confirm(CommitConfirmation::Recovery {
+                    head,
+                    replay,
+                    abort: !enter,
+                })
+            }
+            CommitDialog::Name {
+                oid,
+                kind,
+                mut input,
+            } => {
+                if enter && !input.is_empty() {
+                    let workspace = self.workspace.as_ref()?;
+                    let result = match kind {
+                        CommitName::Branch => workspace.create_branch_at_commit(&oid, &input),
+                        CommitName::Tag { annotated: false } => {
+                            workspace.create_commit_tag(&oid, &input, None)
+                        }
+                        CommitName::Tag { annotated: true } => {
+                            return Some(Dialog::CommitPreview(CommitDialog::TagMessage {
+                                oid,
+                                tag: input,
+                                input: String::new(),
+                            }));
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.message =
+                                format!("Created {}", workspace::label(input.as_bytes()));
+                            self.refresh_commit_refs(&oid);
+                            return None;
+                        }
+                        Err(error) => self.message = error.to_string(),
+                    }
+                } else {
+                    edit_commit_input(&mut input, key, false);
+                }
+                CommitDialog::Name { oid, kind, input }
+            }
+            CommitDialog::TagMessage {
+                oid,
+                tag,
+                mut input,
+            } => {
+                if enter && !input.trim().is_empty() {
+                    match self
+                        .workspace
+                        .as_ref()?
+                        .create_commit_tag(&oid, &tag, Some(&input))
+                    {
+                        Ok(()) => {
+                            self.message =
+                                format!("Created tag {}", workspace::label(tag.as_bytes()));
+                            self.refresh_commit_refs(&oid);
+                            return None;
+                        }
+                        Err(error) => self.message = error.to_string(),
+                    }
+                } else {
+                    edit_commit_input(&mut input, key, true);
+                }
+                CommitDialog::TagMessage { oid, tag, input }
+            }
+            dialog => dialog,
+        };
+        Some(Dialog::CommitPreview(dialog))
+    }
+
+    fn repo_menu(&mut self, ch: char) {
+        let Some(workspace) = &self.workspace else {
+            self.message = "No Git checkout.".into();
+            return;
+        };
+        self.dialog = match ch {
+            'b' => match workspace.branches() {
+                Ok(branches) => Some(Dialog::Branch(Picker::new(branches))),
+                Err(error) => {
+                    self.message = error.to_string();
+                    None
+                }
+            },
+            'f' => Some(Dialog::SyncOptions(SyncAction::Fetch)),
+            'p' => Some(Dialog::SyncOptions(SyncAction::Pull)),
+            'P' => Some(Dialog::SyncOptions(SyncAction::Push)),
+            _ => return,
+        };
+    }
+
+    fn branch_command(&mut self, ch: char) {
+        if matches!(ch, 'b' | 'f' | 'p' | 'P') {
+            self.repo_menu(ch);
+            return;
+        }
+        let (Some(workspace), Some(history)) = (&self.workspace, &mut self.history) else {
+            self.message = "No Git checkout.".into();
+            return;
+        };
+        let Some(branch) = history.branches.get(history.cursor) else {
+            self.message = "Select a branch first.".into();
+            return;
+        };
+        if matches!(ch, 'r' | 'd' | 'u') && !branch.local() {
+            self.message = "Select a local branch.".into();
+            return;
+        }
+        self.dialog = match ch {
+            's' => {
+                if branch.local() || branch.remote() {
+                    self.message = match workspace.switch(branch) {
+                        Ok(()) => {
+                            history.branches.clear();
+                            "Switched branch".into()
+                        }
+                        Err(error) => error.to_string(),
+                    };
+                    self.refresh();
+                } else {
+                    self.message = "Select a local or remote-tracking branch.".into();
+                }
+                None
+            }
+            'n' | 'r' => Some(Dialog::BranchName {
+                source: branch.clone(),
+                rename: ch == 'r',
+                input: String::new(),
+            }),
+            'd' => Some(Dialog::BranchConfirm(BranchOperation::Delete(
+                branch.clone(),
+            ))),
+            'u' => {
+                let mut picker = Picker::new(
+                    history
+                        .branches
+                        .iter()
+                        .filter(|candidate| {
+                            (candidate.local() || candidate.remote())
+                                && candidate.reference() != branch.reference()
+                        })
+                        .cloned()
+                        .collect(),
+                );
+                picker.upstream_for = Some(branch.clone());
+                Some(Dialog::Branch(picker))
+            }
+            'm' | 'R' => match workspace.current_branch_ref() {
+                Ok(current)
+                    if current == branch.reference() || !branch.local() && !branch.remote() =>
+                {
+                    self.message = "Select another local or remote-tracking branch.".into();
+                    None
+                }
+                Ok(current) => Some(Dialog::BranchConfirm(BranchOperation::Integrate {
+                    selected: branch.clone(),
+                    current,
+                    rebase: ch == 'R',
+                })),
+                Err(error) => {
+                    self.message = error.to_string();
+                    None
+                }
+            },
+            _ => None,
+        };
+    }
+
+    fn sync_menu_options(&self, action: SyncAction) -> &'static [SyncOption] {
+        if self.history.is_some() && matches!(action, SyncAction::Push) {
+            BRANCH_PUSH_OPTIONS
+        } else {
+            sync_options(action)
+        }
+    }
+
+    fn confirm_branch(&mut self, operation: &BranchOperation) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let label = operation.label();
+        let result = match operation {
+            BranchOperation::Delete(branch) => {
+                self.message = match workspace.delete_branch(branch) {
+                    Ok(()) => format!("Deleted {}", branch.display_name()),
+                    Err(error) => error.to_string(),
+                };
+                self.refresh();
+                return;
+            }
+            BranchOperation::Integrate {
+                selected,
+                current,
+                rebase,
+            } => workspace.integrate_branch(selected, current, *rebase),
+            BranchOperation::Sync(action, target, option) => {
+                workspace.start_branch_sync(*action, target, option.args)
+            }
+        };
+        match result {
+            Ok(job) => self.sync = Some((label, job)),
+            Err(error) => self.message = format!("{label} failed: {error}"),
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.dialog.is_none()
+                && self
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.graph_focused)
+            {
+                if self.sync.is_none() && key.kind == KeyEventKind::Press {
+                    match self.preview_command('y') {
+                        Ok(dialog) => self.dialog = dialog.map(Dialog::CommitPreview),
+                        Err(error) => self.message = error.to_string(),
+                    }
+                }
+                return false;
+            }
             return self.sync.is_none();
         }
         if key.modifiers == KeyModifiers::CONTROL
@@ -764,12 +2035,155 @@ impl App {
             return false;
         }
         if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('v')
+            && self
+                .history
+                .as_ref()
+                .is_some_and(|history| !history.graph_focused)
+        {
+            if key.kind == KeyEventKind::Press && self.sync.is_none() {
+                self.paste_picks_dialog();
+            }
+            return false;
+        }
+        if key.modifiers == KeyModifiers::CONTROL
             && let KeyCode::Char(ch @ ('d' | 'u')) = key.code
         {
-            self.scroll(ch == 'd', (self.preview_height / 2).max(1));
+            let height = self
+                .history
+                .as_ref()
+                .map_or(self.preview_height, |h| h.height);
+            self.scroll(ch == 'd', (height / 2).max(1));
             return false;
         }
         if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return false;
+        }
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('1') => {
+                    self.history = None;
+                    return false;
+                }
+                KeyCode::Char('2') => {
+                    if self.history.is_none() {
+                        self.history = Some(History::default());
+                        self.refresh_history();
+                    }
+                    return false;
+                }
+                _ => (),
+            }
+        }
+        if let Some(history) = &mut self.history {
+            if history.picks_focused {
+                match key.code {
+                    KeyCode::Char('q') => return self.sync.is_none(),
+                    KeyCode::Tab | KeyCode::Esc | KeyCode::Left => history.picks_focused = false,
+                    KeyCode::BackTab | KeyCode::Right => {
+                        history.picks_focused = false;
+                        history.graph_focused = true;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.picks.cursor =
+                            (self.picks.cursor + 1).min(self.picks.entries.len().saturating_sub(1));
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.picks.cursor = self.picks.cursor.saturating_sub(1)
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete
+                        if key.kind == KeyEventKind::Press
+                            && self.sync.is_none()
+                            && !self.picks.entries.is_empty() =>
+                    {
+                        self.picks.remove(self.picks.cursor);
+                        if self.picks.entries.is_empty() {
+                            history.picks_focused = false;
+                        }
+                    }
+                    KeyCode::Char('p')
+                        if key.kind == KeyEventKind::Press && self.sync.is_none() =>
+                    {
+                        self.paste_picks_dialog()
+                    }
+                    _ => (),
+                }
+                return false;
+            }
+            match key.code {
+                KeyCode::Char('q') => return self.sync.is_none(),
+                KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                    if history.details.take().is_none() {
+                        history.graph_focused = false;
+                        history.selected_commit = None;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right
+                    if !history.graph_focused && history.details.is_none() =>
+                {
+                    history.graph_focused = true;
+                }
+                KeyCode::Tab if history.details.is_none() => {
+                    history.picks_focused = history.graph_focused && !self.picks.entries.is_empty();
+                    history.graph_focused = !history.graph_focused;
+                    history.selected_commit = None;
+                }
+                KeyCode::BackTab if history.details.is_none() => {
+                    history.picks_focused =
+                        !history.graph_focused && !self.picks.entries.is_empty();
+                    history.graph_focused = false;
+                    history.selected_commit = None;
+                }
+                KeyCode::Enter if key.kind == KeyEventKind::Press && history.details.is_none() => {
+                    self.open_commit();
+                }
+                KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up
+                    if history.details.is_some() || history.graph_focused =>
+                {
+                    let down = matches!(key.code, KeyCode::Char('j') | KeyCode::Down);
+                    if history.details.is_some() {
+                        self.scroll(down, 1);
+                    } else {
+                        history.move_commit(down);
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    history.cursor =
+                        (history.cursor + 1).min(history.branches.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    history.cursor = history.cursor.saturating_sub(1);
+                }
+                KeyCode::Char(
+                    ch @ ('c' | 'C' | 'v' | 's' | 'n' | 't' | 'd' | 'y' | 'Y' | 'a' | 'R'),
+                ) if key.kind == KeyEventKind::Press
+                    && self.sync.is_none()
+                    && history.graph_focused =>
+                {
+                    match self.preview_command(ch) {
+                        Ok(dialog) => self.dialog = dialog.map(Dialog::CommitPreview),
+                        Err(error) => self.message = error.to_string(),
+                    }
+                }
+                KeyCode::Char(
+                    ch @ ('b' | 's' | 'n' | 'r' | 'd' | 'u' | 'f' | 'p' | 'P' | 'm' | 'R'),
+                ) if key.kind == KeyEventKind::Press
+                    && self.sync.is_none()
+                    && !history.graph_focused
+                    && history.details.is_none() =>
+                {
+                    if ch == 'p' && !self.picks.entries.is_empty() {
+                        self.paste_picks_dialog();
+                    } else {
+                        self.branch_command(ch);
+                    }
+                }
+                KeyCode::PageDown | KeyCode::PageUp => {
+                    let height = history.height;
+                    self.scroll(key.code == KeyCode::PageDown, height);
+                }
+                _ => (),
+            }
             return false;
         }
         // A pull can change the index and HEAD; don't mutate either from another binding.
@@ -853,27 +2267,10 @@ impl App {
                     self.message = "No Git checkout.".into();
                 }
             }
-            KeyCode::Char('b') => {
-                if let Some(workspace) = &self.workspace {
-                    match workspace.branches() {
-                        Ok(branches) => self.dialog = Some(Dialog::Branch(Picker::new(branches))),
-                        Err(error) => self.message = error.to_string(),
-                    }
-                }
-            }
-            KeyCode::Char(ch @ ('f' | 'p' | 'P'))
+            KeyCode::Char(ch @ ('b' | 'f' | 'p' | 'P'))
                 if key.kind == KeyEventKind::Press && self.sync.is_none() =>
             {
-                if self.workspace.is_some() {
-                    let action = match ch {
-                        'f' => SyncAction::Fetch,
-                        'p' => SyncAction::Pull,
-                        _ => SyncAction::Push,
-                    };
-                    self.dialog = Some(Dialog::SyncOptions(action));
-                } else {
-                    self.message = "No Git checkout.".into();
-                }
+                self.repo_menu(ch);
             }
             _ => (),
         }
@@ -894,7 +2291,7 @@ impl App {
                     "Terminal transparency off".into()
                 };
             }
-            KeyCode::Char('y') => {
+            KeyCode::Char('y') if self.history.is_none() => {
                 if let (Some(row), Some(workspace)) = (self.rows.get(self.cursor), &self.workspace)
                 {
                     let path = match &row.node {
@@ -912,6 +2309,15 @@ impl App {
                 self.message.clear();
                 self.refresh();
             }
+            KeyCode::Char('p')
+                if self.sync.is_none()
+                    && self.workspace.is_some()
+                    && self.history.as_ref().is_some_and(|history| {
+                        !history.graph_focused && !history.picks_focused
+                    }) =>
+            {
+                return Some(Dialog::SyncOptions(SyncAction::Pull));
+            }
             KeyCode::Char('?') => {
                 return Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
             }
@@ -924,8 +2330,12 @@ impl App {
         if key.code == KeyCode::Esc {
             return None;
         }
+        if let Dialog::CommitPreview(dialog) = dialog {
+            return self.commit_dialog_key(dialog, key);
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut dialog {
+            Dialog::CommitPreview(_) => unreachable!("handled above"),
             Dialog::WhichKey if key.kind == KeyEventKind::Press => return self.prefixed_key(key),
             Dialog::WhichKey => (),
             Dialog::Keybinds(search) => match key.code {
@@ -962,12 +2372,26 @@ impl App {
                 if key.kind == KeyEventKind::Press
                     && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
             {
-                let Some(option) = sync_options(*action)
+                let Some(option) = self
+                    .sync_menu_options(*action)
                     .iter()
                     .find(|option| option.key == key.code)
                 else {
                     return Some(dialog);
                 };
+                if self.history.is_some() && !matches!(action, SyncAction::Fetch) {
+                    match self.workspace.as_ref()?.branch_sync_target(*action) {
+                        Ok(target) => {
+                            return Some(Dialog::BranchConfirm(BranchOperation::Sync(
+                                *action, target, option,
+                            )));
+                        }
+                        Err(error) => {
+                            self.message = error.to_string();
+                            return None;
+                        }
+                    }
+                }
                 if matches!(action, SyncAction::Push) {
                     return Some(Dialog::Push(option));
                 }
@@ -1030,7 +2454,65 @@ impl App {
                 KeyCode::Char(ch) if !control => message.push(ch),
                 _ => (),
             },
+            Dialog::BranchConfirm(operation)
+                if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty() =>
+            {
+                self.confirm_branch(operation);
+                return None;
+            }
+            Dialog::BranchConfirm(_) => (),
+            Dialog::BranchName {
+                source,
+                rename,
+                input,
+            } => match key.code {
+                KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                    let workspace = self.workspace.as_ref()?;
+                    let result = if *rename {
+                        workspace.rename_branch(source, input)
+                    } else {
+                        workspace.create_branch_from(source, input)
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.message = format!(
+                                "{} {}",
+                                if *rename { "Renamed to" } else { "Created" },
+                                workspace::label(input.as_bytes())
+                            );
+                            self.refresh();
+                            return None;
+                        }
+                        Err(error) => self.message = error.to_string(),
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(ch)
+                    if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                        && !ch.is_control() =>
+                {
+                    input.push(ch)
+                }
+                _ => (),
+            },
             Dialog::Branch(picker) => match key.code {
+                KeyCode::Delete if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                    if let Some(branch) = &picker.upstream_for {
+                        match self.workspace.as_ref()?.branch_upstream(branch, None) {
+                            Ok(()) => {
+                                self.message =
+                                    format!("Unset upstream for {}", branch.display_name());
+                                self.refresh();
+                                return None;
+                            }
+                            Err(error) => self.message = error.to_string(),
+                        }
+                    }
+                }
                 KeyCode::Down | KeyCode::Char('n') if control || key.code == KeyCode::Down => {
                     picker.cursor = (picker.cursor + 1).min(picker.len().saturating_sub(1));
                 }
@@ -1040,7 +2522,12 @@ impl App {
                 KeyCode::Enter if key.kind == KeyEventKind::Press => {
                     let workspace = self.workspace.as_ref()?;
                     let result = if let Some(&index) = picker.matches.get(picker.cursor) {
-                        workspace.switch(&picker.branches[index])
+                        let selected = &picker.branches[index];
+                        if let Some(branch) = &picker.upstream_for {
+                            workspace.branch_upstream(branch, Some(selected))
+                        } else {
+                            workspace.switch(selected)
+                        }
                     } else if picker.create {
                         workspace.create_branch(&picker.query)
                     } else {
@@ -1048,7 +2535,14 @@ impl App {
                     };
                     match result {
                         Ok(()) => {
-                            self.message = "Switched branch".into();
+                            self.message = if let Some(branch) = &picker.upstream_for {
+                                format!("Set upstream for {}", branch.display_name())
+                            } else {
+                                if let Some(history) = &mut self.history {
+                                    history.branches.clear();
+                                }
+                                "Switched branch".into()
+                            };
                             self.refresh();
                             return None;
                         }
@@ -1076,18 +2570,29 @@ impl App {
             .fg(palette.foreground)
             .bg(palette.surface(self.settings.transparent));
         let border = base.fg(palette.muted);
-        let title = " Sindri ";
+        let tabs = [(" 1 Changes ", false), (" 2 Branches ", true)];
         let outer = Block::bordered()
             .style(base)
             .border_style(border)
-            .title(Span::styled(title, base.fg(palette.accent)))
+            .title(Line::from(
+                std::iter::once(Span::styled(" Sindri ", base.fg(palette.accent)))
+                    .chain(tabs.into_iter().map(|(label, history)| {
+                        let style = if history == self.history.is_some() {
+                            base.fg(palette.background).bg(palette.accent)
+                        } else {
+                            border
+                        };
+                        Span::styled(label, style)
+                    }))
+                    .collect::<Vec<_>>(),
+            ))
             .title_bottom(self.bindings(area.width.saturating_sub(2), palette));
         let mut body = outer.inner(area);
         frame.render_widget(outer, area);
         let progress = self
             .sync
             .as_ref()
-            .map(|(action, _)| format!("{} in progress…", action.label()));
+            .map(|(action, _)| format!("{action} in progress…"));
         let message = progress.as_deref().unwrap_or(&self.message);
         if !message.is_empty() && body.height > 1 {
             body.height -= 1;
@@ -1096,7 +2601,6 @@ impl App {
                 Rect::new(body.x, body.bottom(), body.width, 1),
             );
         }
-        let stacked = self.settings.stacked;
         let left_width = area
             .width
             .div_ceil(6)
@@ -1104,6 +2608,26 @@ impl App {
             .min(body.width);
         let left = Rect::new(body.x, body.y, left_width, body.height);
         let right = Rect::new(left.right(), body.y, body.width - left_width, body.height);
+        if self.history.is_some() {
+            self.draw_history(frame, left, right, palette);
+        } else {
+            self.draw_changes(frame, left, right, palette, base);
+        }
+        if let Some(dialog) = &self.dialog {
+            self.draw_dialog(frame, dialog, palette);
+        }
+    }
+
+    fn draw_changes(
+        &mut self,
+        frame: &mut Frame<'_>,
+        left: Rect,
+        right: Rect,
+        palette: Palette,
+        base: Style,
+    ) {
+        let border = base.fg(palette.muted);
+        let stacked = self.settings.stacked;
         self.draw_tree(frame, left, palette);
         let preview_title = if let Some((node, _)) = &self.preview {
             let name = match node {
@@ -1180,8 +2704,243 @@ impl App {
                 inner,
             );
         }
-        if let Some(dialog) = &self.dialog {
-            self.draw_dialog(frame, dialog, palette);
+    }
+
+    fn draw_history(&mut self, frame: &mut Frame<'_>, left: Rect, right: Rect, palette: Palette) {
+        let history = self.history.as_mut().expect("Branches tab");
+        let accent = Style::default().fg(palette.accent);
+        let muted = Style::default().fg(palette.muted);
+        let mut left = left;
+        if left.height >= 5 {
+            let height = if self.picks.entries.is_empty() {
+                2
+            } else {
+                (left.height / 3).clamp(3, 7).min(left.height - 2)
+            };
+            left.height -= height;
+            let area = Rect::new(left.x, left.bottom(), left.width, height);
+            let block = Block::new()
+                .borders(ratatui::widgets::Borders::TOP)
+                .border_style(if history.picks_focused { accent } else { muted })
+                .title(Span::styled(
+                    format!(" Picks ({}) ", self.picks.entries.len()),
+                    accent,
+                ));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if self.picks.entries.is_empty() {
+                frame.render_widget(Paragraph::new(" No picks queued.").style(muted), inner);
+            } else {
+                let height = usize::from(inner.height);
+                let first = self.picks.cursor.saturating_sub(height.saturating_sub(1));
+                let rows: Vec<_> = self
+                    .picks
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(height)
+                    .map(|(index, pick)| {
+                        let style = if history.picks_focused && index == self.picks.cursor {
+                            Style::default().bg(palette.accent).fg(palette.background)
+                        } else {
+                            Style::default()
+                        };
+                        let subject = if pick.subject.is_empty() {
+                            "(no subject)"
+                        } else {
+                            &pick.subject
+                        };
+                        let mut text = format!(" {}", &pick.commit.oid[..8]);
+                        if let Some(parent) = pick.commit.mainline {
+                            let _ = write!(text, "^{parent}");
+                        }
+                        text.push_str("  ");
+                        text.push_str(subject);
+                        Line::styled(text, style)
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(rows), inner);
+            }
+        }
+        let list = Block::new()
+            .borders(ratatui::widgets::Borders::TOP)
+            .border_style(muted)
+            .title(Span::styled(" Branches ", accent));
+        let list_area = list.inner(left);
+        frame.render_widget(list, left);
+        let height = usize::from(list_area.height);
+        let start = history.cursor.saturating_sub(height.saturating_sub(1));
+        let rows: Vec<_> = history
+            .branches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(index, branch)| {
+                let style = if index == history.cursor {
+                    accent.add_modifier(Modifier::REVERSED)
+                } else if branch.remote() {
+                    muted
+                } else {
+                    Style::default()
+                };
+                let marker = if branch.is_current(&self.status) {
+                    "*"
+                } else {
+                    " "
+                };
+                Line::styled(
+                    format!(" {marker} {}", workspace::label(branch.name.as_bytes())),
+                    style,
+                )
+            })
+            .collect();
+        if history.branches.is_empty() {
+            frame.render_widget(Paragraph::new(" No branches.").style(muted), list_area);
+        } else {
+            frame.render_widget(Paragraph::new(rows), list_area);
+        }
+
+        let panel = Block::new()
+            .borders(ratatui::widgets::Borders::LEFT | ratatui::widgets::Borders::TOP)
+            .border_style(muted)
+            .title(Span::styled(
+                if history.details.is_some() {
+                    " Commit details "
+                } else {
+                    " Commit graph "
+                },
+                accent,
+            ));
+        let inner = panel.inner(right);
+        frame.render_widget(panel, right);
+        history.height = usize::from(inner.height.max(1));
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        if let Some(details) = &mut history.details {
+            let metadata_rows = details.paragraph.line_count(inner.width);
+            let has_diff = details.diff.len() != 0;
+            let panes_height = |area: Rect| {
+                let height = if area.height >= 2 && (self.settings.stacked || area.width == 1) {
+                    area.height / 2
+                } else {
+                    area.height
+                };
+                usize::from(height.saturating_sub(u16::from(height >= 2)))
+            };
+            if has_diff {
+                details.diff.layout(inner, self.settings.stacked, 0);
+                details.max_scroll =
+                    metadata_rows + details.diff.len().saturating_sub(panes_height(inner));
+            } else {
+                details.max_scroll = metadata_rows.saturating_sub(history.height);
+            }
+            details.scroll = details.scroll.min(details.max_scroll);
+            let metadata = metadata_rows
+                .saturating_sub(details.scroll)
+                .min(history.height) as u16;
+            if metadata != 0 {
+                details.paragraph = std::mem::take(&mut details.paragraph)
+                    .scroll((details.scroll.min(usize::from(u16::MAX)) as u16, 0));
+                frame.render_widget(
+                    &details.paragraph,
+                    Rect::new(inner.x, inner.y, inner.width, metadata),
+                );
+            }
+            let area = Rect::new(
+                inner.x,
+                inner.y + metadata,
+                inner.width,
+                inner.height - metadata,
+            );
+            if has_diff && (area.height >= 2 || (area.height != 0 && metadata == 0)) {
+                let scroll = if metadata == 0 {
+                    details.scroll.saturating_sub(metadata_rows)
+                } else {
+                    0
+                };
+                let scroll = scroll.min(details.diff.len().saturating_sub(panes_height(area)));
+                details
+                    .diff
+                    .draw(frame, area, self.settings, scroll, None, palette);
+            }
+            return;
+        }
+        if history.graph.is_empty() {
+            let hint = if self.workspace.is_some() {
+                "No commits to show."
+            } else {
+                "No Git checkout in the current directory."
+            };
+            frame.render_widget(Paragraph::new(hint).style(muted), inner);
+            history.graph_rows = 0;
+            return;
+        }
+        if history.graph_width != inner.width {
+            history.graph_width = inner.width;
+            history.graph_rows = 0;
+            for row in &mut history.graph {
+                row.start = history.graph_rows;
+                history.graph_rows += row.paragraph.line_count(inner.width).max(1);
+            }
+        }
+        if let Some(index) = history.selected_commit {
+            let start = history.graph[index].start;
+            history.scroll = history
+                .scroll
+                .clamp((start + 1).saturating_sub(history.height), start);
+        }
+        let last = history.graph_rows.saturating_sub(history.height);
+        history.scroll = history.scroll.min(last);
+        let first = history
+            .graph
+            .partition_point(|row| row.start <= history.scroll)
+            .saturating_sub(1);
+        let selected = if history.graph_focused {
+            history.active_commit()
+        } else {
+            None
+        };
+        for index in first..history.graph.len() {
+            let end = history
+                .graph
+                .get(index + 1)
+                .map_or(history.graph_rows, |next| next.start);
+            let row = &mut history.graph[index];
+            let offset = row.start.saturating_sub(history.scroll);
+            if offset >= history.height {
+                break;
+            }
+            let height = (end - history.scroll.max(row.start)).min(history.height - offset);
+            let skip = history
+                .scroll
+                .saturating_sub(row.start)
+                .min(usize::from(u16::MAX));
+            row.paragraph = std::mem::take(&mut row.paragraph).scroll((skip as u16, 0));
+            let area = Rect::new(inner.x, inner.y + offset as u16, inner.width, height as u16);
+            frame.render_widget(&row.paragraph, area);
+            if selected == Some(index) {
+                frame.buffer_mut().set_style(
+                    area,
+                    Style::default()
+                        .bg(palette.accent)
+                        .fg(palette.background)
+                        .add_modifier(Modifier::BOLD)
+                        .remove_modifier(Modifier::DIM),
+                );
+            }
+            if row
+                .oid
+                .as_deref()
+                .is_some_and(|oid| self.picks.entries.iter().any(|pick| pick.commit.oid == oid))
+            {
+                frame.render_widget(
+                    Span::styled("+", accent.add_modifier(Modifier::BOLD)),
+                    Rect::new(area.x - 1, area.y, 1, 1),
+                );
+            }
         }
     }
 
@@ -1198,6 +2957,38 @@ impl App {
             format!(" Ctrl+{} More ", self.settings.prefix.to_ascii_uppercase()),
             active,
         );
+        if let Some(history) = &self.history {
+            let help = if history.picks_focused {
+                " ↑↓/jk Select pick  Delete Remove  p Paste to selected branch  Tab Branches "
+            } else if history.details.is_some() {
+                " ↑↓/jk Scroll  Esc Graph  Ctrl+C/y Pick/Unpick  Y Copy hash "
+            } else if history.graph_focused {
+                " ↑↓/jk Select commit  Enter Details  Ctrl+C/y Pick/Unpick  Tab Picks  Y Copy hash "
+            } else if self.settings.prefix == 'v' {
+                " Enter Graph  p Paste queued picks  Shift+Tab Picks  b/s/n/r/d/u/m/R Branch  f/P Sync "
+            } else {
+                " Enter Graph  Ctrl+V/p Paste picks  b/s/n/r/d/u/m/R Branch  f/P Sync "
+            };
+            return if help.width() + more.width() <= width {
+                Line::from(vec![Span::styled(help, active), more])
+            } else {
+                let compact = if history.picks_focused {
+                    " ↑↓/jk  Del Remove  p Paste  Tab Branches "
+                } else if history.graph_focused {
+                    " ↑↓/jk  Ctrl+C/y Pick/Unpick  Tab Picks "
+                } else if self.settings.prefix == 'v' {
+                    " Enter Graph · p Paste picks "
+                } else {
+                    " Enter Graph · Ctrl+V/p Paste picks "
+                };
+                if compact.width() + more.width() <= width {
+                    Line::from(vec![Span::styled(compact, active), more])
+                } else {
+                    Line::from(more)
+                }
+            }
+            .alignment(Alignment::Center);
+        }
         let candidates: [(&str, &str, &str); 3] = if self.in_preview {
             [
                 (
@@ -1407,9 +3198,29 @@ impl App {
             } => (action.label(), 3 + targets.len().clamp(1, 10) as u16),
             Dialog::CommitOptions => ("Commit", COMMIT_OPTIONS.len() as u16 + 2),
             Dialog::Commit(option, _) => (option.label, 8),
-            Dialog::SyncOptions(action) => (action.label(), sync_options(*action).len() as u16 + 2),
+            Dialog::SyncOptions(action) => (
+                action.label(),
+                self.sync_menu_options(*action).len() as u16 + 2,
+            ),
             Dialog::Push(_) => ("Confirm push", 3),
-            Dialog::Branch(_) => ("Switch branch", 14),
+            Dialog::Branch(picker) => (
+                if picker.upstream_for.is_some() {
+                    "Set upstream"
+                } else {
+                    "Switch branch"
+                },
+                14,
+            ),
+            Dialog::BranchName { rename, .. } => (
+                if *rename {
+                    "Rename branch"
+                } else {
+                    "Create branch"
+                },
+                6,
+            ),
+            Dialog::BranchConfirm(operation) => (operation.label(), 7),
+            Dialog::CommitPreview(dialog) => (dialog.title(), dialog.height()),
             Dialog::WhichKey => ("Which-Key", PREFIX_BINDINGS.len() as u16 + 2),
             Dialog::Keybinds(_) => ("Keybindings", 16),
         };
@@ -1436,7 +3247,13 @@ impl App {
             Dialog::Commit(_, _) => " Enter Commit · Alt+Enter New line · Esc Cancel ",
             Dialog::SyncOptions(_) | Dialog::CommitOptions => " Choose a key · Esc Cancel ",
             Dialog::Push(_) => " Enter Push · Esc Cancel ",
+            Dialog::Branch(picker) if picker.upstream_for.is_some() => {
+                " ↑↓ Move · Enter Set · Delete Unset · Esc Cancel "
+            }
             Dialog::Branch(_) => " ↑↓ / Ctrl+n/p Move · Enter Select · Esc Cancel ",
+            Dialog::BranchName { .. } => " Enter Save · Esc Cancel ",
+            Dialog::BranchConfirm(_) => " Enter Confirm · Esc Cancel ",
+            Dialog::CommitPreview(dialog) => dialog.help(),
             Dialog::Confirm { .. } => " Enter Confirm · Esc Cancel · ↑↓ Scroll ",
             Dialog::WhichKey => " Esc Cancel ",
             Dialog::Keybinds(_) => " ↑↓ Browse · Esc Close ",
@@ -1458,6 +3275,7 @@ impl App {
         frame.render_widget(Clear, area);
         frame.render_widget(popup, area);
         match dialog {
+            Dialog::CommitPreview(dialog) => draw_commit_dialog(frame, dialog, body, base, palette),
             Dialog::WhichKey => {
                 let lines: Vec<_> = PREFIX_BINDINGS
                     .iter()
@@ -1506,7 +3324,7 @@ impl App {
             }
             Dialog::SyncOptions(_) | Dialog::CommitOptions => {
                 let options = match dialog {
-                    Dialog::SyncOptions(action) => sync_options(*action),
+                    Dialog::SyncOptions(action) => self.sync_menu_options(*action),
                     _ => COMMIT_OPTIONS,
                 };
                 let lines: Vec<_> = options
@@ -1575,9 +3393,42 @@ impl App {
                     body,
                 );
             }
+            Dialog::BranchConfirm(operation) => {
+                frame.render_widget(
+                    Paragraph::new(operation.question())
+                        .style(base.fg(palette.yellow))
+                        .wrap(Wrap { trim: false }),
+                    body,
+                );
+            }
+            Dialog::BranchName {
+                source,
+                rename,
+                input,
+            } => {
+                let description = if *rename {
+                    "Rename"
+                } else {
+                    "Create a branch from"
+                };
+                let input = workspace::label(input.as_bytes());
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "{description} {}\nName: {input}▏",
+                        source.display_name()
+                    ))
+                    .style(base)
+                    .wrap(Wrap { trim: false }),
+                    body,
+                );
+            }
             Dialog::Branch(picker) => {
                 let query = if picker.query.is_empty() {
-                    "Search local and remote branches".into()
+                    if let Some(branch) = &picker.upstream_for {
+                        format!("Search for an upstream for {}", branch.display_name())
+                    } else {
+                        "Search local and remote branches".into()
+                    }
                 } else {
                     format!("» {}▏", picker.query)
                 };
@@ -1585,7 +3436,11 @@ impl App {
                 let height = usize::from(body.height.saturating_sub(1));
                 if picker.len() == 0 {
                     lines.push(Line::styled(
-                        "No branches. Type a name to create one.",
+                        if picker.upstream_for.is_some() {
+                            "No matching upstream branches."
+                        } else {
+                            "No branches. Type a name to create one."
+                        },
                         base.fg(palette.muted),
                     ));
                 }
@@ -1616,6 +3471,69 @@ impl App {
             }
         }
     }
+}
+
+fn edit_commit_input(input: &mut String, key: KeyEvent, multiline: bool) {
+    match key.code {
+        KeyCode::Enter if multiline && key.modifiers == KeyModifiers::ALT => input.push('\n'),
+        KeyCode::Backspace if key.modifiers.is_empty() => {
+            input.pop();
+        }
+        KeyCode::Char(ch)
+            if !ch.is_control() && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+        {
+            input.push(ch);
+        }
+        _ => (),
+    }
+}
+
+fn draw_commit_dialog(
+    frame: &mut Frame<'_>,
+    dialog: &CommitDialog,
+    body: Rect,
+    base: Style,
+    palette: Palette,
+) {
+    let widget = match dialog {
+        CommitDialog::Confirm { operation, visible } => {
+            let widget = Paragraph::new(operation.text()).style(base.fg(palette.yellow)).wrap(Wrap { trim: false });
+            visible.set(body.width != 0 && widget.line_count(body.width) <= usize::from(body.height));
+            widget
+        }
+        CommitDialog::Pick(choice, cursor) => {
+            let height = usize::from(body.height);
+            let start = cursor.saturating_sub(height.saturating_sub(1));
+            let rows: Vec<_> = (start..choice.len()).take(height)
+                .map(|index| {
+                    let style = if index == *cursor { base.fg(palette.background).bg(palette.accent) } else { base };
+                    Line::styled(choice.item(index), style)
+                })
+                .collect();
+            Paragraph::new(rows)
+        }
+        CommitDialog::Name { oid, input, .. } => {
+            let input = workspace::label(input.as_bytes());
+            Paragraph::new(format!("Commit: {oid}\nName: {input}▏"))
+                .style(base).wrap(Wrap { trim: false })
+        }
+        CommitDialog::TagMessage { tag, input, .. } => {
+            let tag = workspace::label(tag.as_bytes());
+            let message = input.split('\n').map(|line| workspace::label(line.as_bytes()))
+                .collect::<Vec<_>>().join("\n");
+            let widget = Paragraph::new(format!("Tag: {tag}\n{message}▏"))
+                .style(base).wrap(Wrap { trim: false });
+            let offset = widget.line_count(body.width).saturating_sub(usize::from(body.height));
+            widget.scroll((offset.min(usize::from(u16::MAX)) as u16, 0))
+        }
+        CommitDialog::TagType(_) => Paragraph::new(" Enter  Lightweight tag\n a      Annotated tag").style(base),
+        CommitDialog::Reset { .. } => Paragraph::new(" Enter  Soft reset (keep index and working files)\n m      Mixed reset (reset index, keep working files)").style(base),
+        CommitDialog::Recovery { replay, .. } => Paragraph::new(format!(
+            " Enter  Continue {}\n a      Abort {}",
+            replay.kind.label(), replay.kind.label(),
+        )).style(base),
+    };
+    frame.render_widget(widget, body);
 }
 
 /// Folders beyond this many changed files preview only the first ones, to keep hovering instant.
