@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fmt::Write as _,
     io,
     path::{Path, PathBuf},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -20,7 +22,7 @@ use crate::{
     config::Settings,
     desktop::{self, Palette, Theme},
     preview::Preview,
-    workspace::{self, Action, Branch, Change, Layer, Status, Workspace, path_label},
+    workspace::{self, Action, Branch, Change, Layer, Status, SyncAction, Workspace, path_label},
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -180,7 +182,7 @@ fn rank(name: &str, query: &str) -> Option<(u8, usize)> {
 
 const DIRECT_BINDINGS: &[(&str, &str)] = &[
     ("j/k / ↑↓", "Move through the tree"),
-    ("h", "Fold or move to the parent"),
+    ("h / ←", "Fold or move to the parent"),
     ("l / Enter", "Open a tree item or focus the diff"),
     ("Tab", "Focus the diff from the tree"),
     ("v", "Mark a file or folder"),
@@ -188,8 +190,11 @@ const DIRECT_BINDINGS: &[(&str, &str)] = &[
     ("Space", "Stage or unstage files"),
     ("d", "Discard changes"),
     ("s", "Stash changes"),
-    ("c", "Commit staged changes"),
+    ("c", "Commit options"),
     ("b", "Switch or create a branch"),
+    ("f", "Fetch options"),
+    ("p", "Pull options"),
+    ("P", "Push options"),
     ("j/k / ↑↓", "Select a diff hunk"),
     ("Space", "Stage or unstage a hunk"),
     ("h / ← / Esc / Tab", "Return from the diff to the tree"),
@@ -256,13 +261,84 @@ impl KeybindSearch {
     }
 }
 
+struct SyncOption {
+    key: KeyCode,
+    label: &'static str,
+    args: &'static [&'static str],
+}
+
+impl SyncOption {
+    const fn new(key: KeyCode, label: &'static str, args: &'static [&'static str]) -> Self {
+        Self { key, label, args }
+    }
+}
+
+fn sync_options(action: SyncAction) -> &'static [SyncOption] {
+    use KeyCode::{Char, Enter};
+    match action {
+        SyncAction::Fetch => {
+            const {
+                &[
+                    SyncOption::new(Enter, "Fetch default remote", &[]),
+                    SyncOption::new(Char('a'), "Append to FETCH_HEAD (-a)", &["-a"]),
+                    SyncOption::new(Char('A'), "Fetch all remotes", &["--all"]),
+                    SyncOption::new(Char('p'), "Prune stale remote-tracking refs", &["--prune"]),
+                    SyncOption::new(Char('t'), "Fetch tags", &["--tags"]),
+                ]
+            }
+        }
+        SyncAction::Pull => {
+            const {
+                &[
+                    SyncOption::new(Enter, "Fast-forward only", &["--no-rebase", "--ff-only"]),
+                    SyncOption::new(Char('r'), "Rebase local commits", &["--rebase", "--ff"]),
+                    SyncOption::new(
+                        Char('m'),
+                        "Merge if branches diverged",
+                        &["--no-rebase", "--ff"],
+                    ),
+                ]
+            }
+        }
+        SyncAction::Push => {
+            const {
+                &[
+                    SyncOption::new(Enter, "Push using Git defaults", &[]),
+                    SyncOption::new(Char('u'), "Push and set upstream", &["--set-upstream"]),
+                    SyncOption::new(Char('t'), "Push tags", &["--tags"]),
+                    SyncOption::new(Char('a'), "Push atomically", &["--atomic"]),
+                    SyncOption::new(
+                        Char('f'),
+                        "Force with lease (rewrite upstream)",
+                        &["--force-with-lease"],
+                    ),
+                ]
+            }
+        }
+    }
+}
+
+const COMMIT_OPTIONS: &[SyncOption] = &[
+    SyncOption::new(KeyCode::Enter, "Commit staged changes", &[]),
+    SyncOption::new(KeyCode::Char('a'), "Amend last commit", &["--amend"]),
+    SyncOption::new(
+        KeyCode::Char('e'),
+        "Allow an empty commit",
+        &["--allow-empty"],
+    ),
+    SyncOption::new(KeyCode::Char('s'), "Sign off commit", &["--signoff"]),
+];
+
 enum Dialog {
     Confirm {
         action: Action,
         targets: BTreeMap<PathBuf, Change>,
         scroll: usize,
     },
-    Commit(String),
+    CommitOptions,
+    Commit(&'static SyncOption, String),
+    SyncOptions(SyncAction),
+    Push(&'static SyncOption),
     Branch(Picker),
     WhichKey,
     Keybinds(KeybindSearch),
@@ -287,6 +363,7 @@ struct App {
     stale: bool,
     settings: Settings,
     dialog: Option<Dialog>,
+    sync: Option<(SyncAction, JoinHandle<io::Result<()>>)>,
     message: String,
     theme: Theme,
 }
@@ -303,6 +380,7 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
     let mut dirty = true;
     let mut last_theme = Instant::now();
     loop {
+        dirty |= app.finish_sync();
         // Load the hovered preview only once queued keys are handled, so held j/k stays responsive.
         if dirty && !event::poll(Duration::ZERO)? {
             app.sync_preview();
@@ -310,7 +388,13 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
             dirty = false;
         }
         let period = Duration::from_millis(750);
-        if event::poll(period.saturating_sub(last_theme.elapsed()))? {
+        let wait = period.saturating_sub(last_theme.elapsed());
+        let wait = if app.sync.is_some() {
+            wait.min(Duration::from_millis(50))
+        } else {
+            wait
+        };
+        if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let previous = app.settings;
@@ -362,6 +446,7 @@ impl App {
             stale: false,
             settings: Settings::default(),
             dialog: None,
+            sync: None,
             message: String::new(),
             theme: Theme::new(),
         };
@@ -584,7 +669,9 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc | KeyCode::Tab => {
                 self.in_preview = false
             }
-            KeyCode::Char('q' | 'c' | 'b') | KeyCode::PageUp | KeyCode::PageDown => {
+            KeyCode::Char('q' | 'c' | 'b' | 'f' | 'p' | 'P')
+            | KeyCode::PageUp
+            | KeyCode::PageDown => {
                 return false;
             }
             _ => (),
@@ -607,7 +694,7 @@ impl App {
 
     fn paste(&mut self, text: &str) {
         match &mut self.dialog {
-            Some(Dialog::Commit(message)) => message.extend(
+            Some(Dialog::Commit(_, message)) => message.extend(
                 text.replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .chars()
@@ -633,9 +720,35 @@ impl App {
         self.status.paths.values().any(Change::staged)
     }
 
+    fn start_sync(&mut self, action: SyncAction, option: &SyncOption) {
+        let Some(workspace) = &self.workspace else {
+            self.message = "No Git checkout.".into();
+            return;
+        };
+        match workspace.start_sync(action, option.args) {
+            Ok(job) => self.sync = Some((action, job)),
+            Err(error) => self.message = format!("{} failed: {error}", action.label()),
+        }
+    }
+
+    fn finish_sync(&mut self) -> bool {
+        if !self.sync.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+            return false;
+        }
+        let (action, job) = self.sync.take().expect("finished Git operation");
+        let label = action.label();
+        self.message = match job.join() {
+            Ok(Ok(())) => format!("{label} complete"),
+            Ok(Err(error)) => format!("{label} failed: {error}"),
+            Err(_) => format!("{label} worker failed"),
+        };
+        self.refresh();
+        true
+    }
+
     fn key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return true;
+            return self.sync.is_none();
         }
         if key.modifiers == KeyModifiers::CONTROL
             && key.code == KeyCode::Char(self.settings.prefix)
@@ -659,6 +772,12 @@ impl App {
         if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
             return false;
         }
+        // A pull can change the index and HEAD; don't mutate either from another binding.
+        if self.sync.is_some()
+            && matches!(key.code, KeyCode::Char(' ' | 'd' | 's' | 'b' | 'c' | 'q'))
+        {
+            return false;
+        }
         if self.in_preview && self.preview_key(key) {
             return false;
         }
@@ -669,7 +788,7 @@ impl App {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1))
             }
             KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Char('h') => {
+            KeyCode::Char('h') | KeyCode::Left => {
                 if let Some(row) = focused {
                     if row.open {
                         self.flip(row.node.clone());
@@ -727,11 +846,11 @@ impl App {
             KeyCode::Tab => self.enter_preview(),
             KeyCode::PageDown => self.scroll(true, self.preview_height),
             KeyCode::PageUp => self.scroll(false, self.preview_height),
-            KeyCode::Char('c') => {
-                if self.can_commit() {
-                    self.dialog = Some(Dialog::Commit(String::new()));
+            KeyCode::Char('c') if key.kind == KeyEventKind::Press => {
+                if self.workspace.is_some() {
+                    self.dialog = Some(Dialog::CommitOptions);
                 } else {
-                    self.message = "No staged changes to commit.".into();
+                    self.message = "No Git checkout.".into();
                 }
             }
             KeyCode::Char('b') => {
@@ -740,6 +859,20 @@ impl App {
                         Ok(branches) => self.dialog = Some(Dialog::Branch(Picker::new(branches))),
                         Err(error) => self.message = error.to_string(),
                     }
+                }
+            }
+            KeyCode::Char(ch @ ('f' | 'p' | 'P'))
+                if key.kind == KeyEventKind::Press && self.sync.is_none() =>
+            {
+                if self.workspace.is_some() {
+                    let action = match ch {
+                        'f' => SyncAction::Fetch,
+                        'p' => SyncAction::Pull,
+                        _ => SyncAction::Push,
+                    };
+                    self.dialog = Some(Dialog::SyncOptions(action));
+                } else {
+                    self.message = "No Git checkout.".into();
                 }
             }
             _ => (),
@@ -825,13 +958,63 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 _ => (),
             },
-            Dialog::Commit(message) => match key.code {
+            Dialog::SyncOptions(action)
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            {
+                let Some(option) = sync_options(*action)
+                    .iter()
+                    .find(|option| option.key == key.code)
+                else {
+                    return Some(dialog);
+                };
+                if matches!(action, SyncAction::Push) {
+                    return Some(Dialog::Push(option));
+                }
+                self.start_sync(*action, option);
+                return None;
+            }
+            Dialog::Push(option)
+                if key.code == KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && key.kind == KeyEventKind::Press =>
+            {
+                self.start_sync(SyncAction::Push, option);
+                return None;
+            }
+            Dialog::SyncOptions(_) | Dialog::Push(_) => (),
+            Dialog::CommitOptions
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                let Some(option) = COMMIT_OPTIONS.iter().find(|option| option.key == key.code)
+                else {
+                    return Some(dialog);
+                };
+                let message = match key.code {
+                    KeyCode::Char('a') => match self.workspace.as_ref()?.last_commit_message() {
+                        Ok(message) => message,
+                        Err(error) => {
+                            self.message = error.to_string();
+                            return None;
+                        }
+                    },
+                    KeyCode::Char('e') => String::new(),
+                    _ if self.can_commit() => String::new(),
+                    _ => {
+                        self.message = "No staged changes to commit.".into();
+                        return None;
+                    }
+                };
+                return Some(Dialog::Commit(option, message));
+            }
+            Dialog::CommitOptions => (),
+            Dialog::Commit(option, message) => match key.code {
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => message.push('\n'),
                 KeyCode::Enter if !message.trim().is_empty() && key.kind == KeyEventKind::Press => {
                     let workspace = self.workspace.as_ref()?;
-                    match workspace.commit(message) {
+                    match workspace.commit(message, option.args) {
                         Ok(()) => {
-                            self.message = "Committed staged changes".into();
+                            self.message = "Commit complete".into();
                             self.refresh();
                             return None;
                         }
@@ -901,15 +1084,24 @@ impl App {
             .title_bottom(self.bindings(area.width.saturating_sub(2), palette));
         let mut body = outer.inner(area);
         frame.render_widget(outer, area);
-        if !self.message.is_empty() && body.height > 1 {
+        let progress = self
+            .sync
+            .as_ref()
+            .map(|(action, _)| format!("{} in progress…", action.label()));
+        let message = progress.as_deref().unwrap_or(&self.message);
+        if !message.is_empty() && body.height > 1 {
             body.height -= 1;
             frame.render_widget(
-                Paragraph::new(self.message.as_str()).style(base.fg(palette.yellow)),
+                Paragraph::new(message).style(base.fg(palette.yellow)),
                 Rect::new(body.x, body.bottom(), body.width, 1),
             );
         }
         let stacked = self.settings.stacked;
-        let left_width = area.width.div_ceil(6).min(body.width);
+        let left_width = area
+            .width
+            .div_ceil(6)
+            .max(26.min(body.width / 2))
+            .min(body.width);
         let left = Rect::new(body.x, body.y, left_width, body.height);
         let right = Rect::new(left.right(), body.y, body.width - left_width, body.height);
         self.draw_tree(frame, left, palette);
@@ -997,7 +1189,11 @@ impl App {
         let active = Style::default().fg(palette.foreground);
         let muted = Style::default().fg(palette.muted);
         let width = usize::from(width);
-        let commit = if self.can_commit() { active } else { muted };
+        let commit = if self.workspace.is_some() && self.sync.is_none() {
+            active
+        } else {
+            muted
+        };
         let more = Span::styled(
             format!(" Ctrl+{} More ", self.settings.prefix.to_ascii_uppercase()),
             active,
@@ -1006,29 +1202,29 @@ impl App {
             [
                 (
                     " ↑↓/jk Hunk  Space Stage/Unstage hunk  ^d/^u Scroll  h/Esc/Tab Tree  ",
-                    "  b Branch  q Quit ",
+                    "  b Branch  f Fetch  p Pull  P Push  q Quit ",
                     "c Commit",
                 ),
                 (
                     " jk Hunk  ␣ Stage±  ^d^u Scroll  h Tree  ",
-                    "  b Branch  q Quit ",
+                    "  b Branch  f Fetch  p Pull  P Push  q Quit ",
                     "c Commit",
                 ),
-                (" jk ␣ ^d^u h ", " b q ", "c"),
+                (" jk ␣ ^d^u h ", " b f/p/P q ", "c"),
             ]
         } else {
             [
                 (
-                    " ↑↓/jk Move  h Fold  l/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  ",
-                    "  b Branch  ^d/^u Scroll  q Quit ",
+                    " ↑↓/jk Move  h/← Fold  l/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  ",
+                    "  b Branch  f Fetch  p Pull  P Push  ^d/^u Scroll  q Quit ",
                     "c Commit",
                 ),
                 (
-                    " jk/↑↓  h Fold  l/↵ Open  v Mark  ␣ Stage±  d Discard  s Stash  ",
-                    "  b Branch  q Quit ",
+                    " jk/↑↓  h/← Fold  l/↵ Open  v Mark  ␣ Stage±  d Discard  s Stash  ",
+                    "  b Branch  f Fetch  p Pull  P Push  q Quit ",
                     "c Commit",
                 ),
-                (" jk↑↓ h l↵ v ␣ d s ", " b q ", "c"),
+                (" jk↑↓ h l↵ v ␣ d s ", " b f/p/P q ", "c"),
             ]
         };
         for (start, end, label) in candidates {
@@ -1117,7 +1313,7 @@ impl App {
                 " "
             };
             let pad = " ".repeat((2 * row.depth).min(usize::from(area.width.saturating_sub(10))));
-            let line_area = Rect::new(area.x, area.y + offset as u16, area.width, 1);
+            let mut line_area = Rect::new(area.x, area.y + offset as u16, area.width, 1);
             let background = if focused {
                 base.bg(palette.accent).fg(palette.background)
             } else if marked {
@@ -1144,29 +1340,60 @@ impl App {
                 Span::styled(format!("{badge} "), status_style),
                 Span::styled(name, background),
             ]);
-            // Project keeps its marker, icon and at least 4 cells of name; the branch gets the rest.
-            let reserved = line.width().min(line.width() - line.spans[3].width() + 4) as u16;
             frame.buffer_mut().set_style(line_area, background);
-            frame.render_widget(Paragraph::new(line), line_area);
-            if matches!(row.node, Node::Project) && !self.status.branch.is_empty() {
+            if row.node == Node::Project && !self.status.branch.is_empty() {
                 let style = if focused {
                     background
                 } else {
                     background.fg(palette.muted)
                 };
-                let branch = Line::styled(
-                    format!(" {} ", self.status.branch),
-                    style.add_modifier(Modifier::ITALIC),
+                let branch = format!(" {}", self.status.branch);
+                let status = self.branch_badges();
+                // Keep at least four cells of the project name; trim the branch before the badges.
+                let name = line.spans[3].width();
+                let room =
+                    usize::from(line_area.width).saturating_sub(line.width() - name + name.min(4));
+                let status_width = status.width().min(room);
+                let branch_width = branch.width().min(room - status_width);
+                line_area.width -= (status_width + branch_width) as u16;
+                let slot = Rect::new(line_area.right(), line_area.y, branch_width as u16, 1);
+                frame.render_widget(
+                    Paragraph::new(branch).style(style.add_modifier(Modifier::ITALIC)),
+                    slot,
                 );
-                let width = (branch.width() as u16).min(line_area.width.saturating_sub(reserved));
-                let slot = Rect {
-                    x: line_area.right() - width,
-                    width,
-                    ..line_area
-                };
-                frame.render_widget(Paragraph::new(branch), slot);
+                frame.render_widget(
+                    Paragraph::new(status).style(style),
+                    Rect::new(slot.right(), slot.y, status_width as u16, 1),
+                );
             }
+            frame.render_widget(Paragraph::new(line), line_area);
         }
+    }
+
+    fn branch_badges(&self) -> String {
+        let mut badges = String::from(" ");
+        if self.can_commit() {
+            badges.push('+');
+        }
+        if self.status.paths.values().any(Change::unstaged) {
+            badges.push('*');
+        }
+        match self.status.ahead_behind {
+            Some((0, 0)) => badges.push('='),
+            Some((ahead, behind)) => {
+                if ahead > 0 {
+                    let _ = write!(badges, "↑{ahead}");
+                }
+                if behind > 0 {
+                    let _ = write!(badges, "↓{behind}");
+                }
+            }
+            None if self.status.has_upstream => badges.push('?'),
+            None if self.status.branch != "(detached)" => badges.push('–'),
+            None => (),
+        }
+        badges.push(' ');
+        badges
     }
 
     fn draw_dialog(&self, frame: &mut Frame<'_>, dialog: &Dialog, palette: Palette) {
@@ -1181,7 +1408,10 @@ impl App {
             Dialog::Confirm {
                 action, targets, ..
             } => (action.label(), 3 + targets.len().clamp(1, 10) as u16),
-            Dialog::Commit(_) => ("Commit staged changes", 8),
+            Dialog::CommitOptions => ("Commit", COMMIT_OPTIONS.len() as u16 + 2),
+            Dialog::Commit(option, _) => (option.label, 8),
+            Dialog::SyncOptions(action) => (action.label(), sync_options(*action).len() as u16 + 2),
+            Dialog::Push(_) => ("Confirm push", 3),
             Dialog::Branch(_) => ("Switch branch", 14),
             Dialog::WhichKey => ("Which-Key", PREFIX_BINDINGS.len() as u16 + 2),
             Dialog::Keybinds(_) => ("Keybindings", 16),
@@ -1206,7 +1436,9 @@ impl App {
             .bg(palette.surface(self.settings.transparent));
         let accent = base.fg(palette.accent);
         let help = match dialog {
-            Dialog::Commit(_) => " Enter Commit · Alt+Enter New line · Esc Cancel ",
+            Dialog::Commit(_, _) => " Enter Commit · Alt+Enter New line · Esc Cancel ",
+            Dialog::SyncOptions(_) | Dialog::CommitOptions => " Choose a key · Esc Cancel ",
+            Dialog::Push(_) => " Enter Push · Esc Cancel ",
             Dialog::Branch(_) => " ↑↓ / Ctrl+n/p Move · Enter Select · Esc Cancel ",
             Dialog::Confirm { .. } => " Enter Confirm · Esc Cancel · ↑↓ Scroll ",
             Dialog::WhichKey => " Esc Cancel ",
@@ -1275,6 +1507,36 @@ impl App {
                 }
                 frame.render_widget(Paragraph::new(lines).style(base), body);
             }
+            Dialog::SyncOptions(_) | Dialog::CommitOptions => {
+                let options = match dialog {
+                    Dialog::SyncOptions(action) => sync_options(*action),
+                    _ => COMMIT_OPTIONS,
+                };
+                let lines: Vec<_> = options
+                    .iter()
+                    .take(usize::from(body.height))
+                    .map(|option| {
+                        let key = match option.key {
+                            KeyCode::Char(ch) => format!(" {ch}  "),
+                            _ => " Enter  ".into(),
+                        };
+                        Line::from(vec![Span::styled(key, accent), Span::raw(option.label)])
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(lines).style(base), body);
+            }
+            Dialog::Push(option) => frame.render_widget(
+                Paragraph::new(if option.args.contains(&"--force-with-lease") {
+                    format!(
+                        " Rewrite the upstream of {} if the lease still matches?",
+                        self.status.branch
+                    )
+                } else {
+                    format!(" {} using the configured Git destination?", option.label)
+                })
+                .style(base.fg(palette.yellow)),
+                body,
+            ),
             Dialog::Confirm {
                 action,
                 targets,
@@ -1300,7 +1562,7 @@ impl App {
                 );
                 frame.render_widget(Paragraph::new(lines).style(base), body);
             }
-            Dialog::Commit(message) => {
+            Dialog::Commit(_, message) => {
                 let input = if message.is_empty() {
                     "Commit message ▏".into()
                 } else {
