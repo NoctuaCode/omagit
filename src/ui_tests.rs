@@ -186,14 +186,64 @@ fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
 }
 
 #[test]
-fn left_folds_an_open_folder_and_moves_a_closed_folder_to_its_parent() {
+fn changes_puts_the_checkout_at_the_top_without_a_host_or_local_row() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
+    let mut app = App::new(&fixture.repo);
+    let view = screen(&mut app);
+    assert!(view.contains("│›  project"));
+    assert!(!view.contains("Local") && !view.contains("example.invalid"));
+}
+
+#[test]
+fn changes_shows_clean_submodules_and_nested_checkouts_with_a_git_icon() {
+    let fixture = Fixture::new();
+    let child = Fixture::new();
+    child.write("child.txt", "base\n");
+    child.commit_base();
+    fixture.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        child.repo.to_str().unwrap(),
+        "child-module",
+    ]);
+    fixture.commit_base();
+    fixture.git(&[
+        "clone",
+        "-q",
+        child.repo.to_str().unwrap(),
+        "child-checkout",
+    ]);
+    fixture.write("child-checkout/nested.txt", "untracked\n");
+    let mut app = App::new(&fixture.repo);
+    app.sync_preview();
+    let view = screen(&mut app);
+    assert!(view.contains(" child-module"));
+    assert!(view.contains("? child-checkout"));
+    assert!(!view.contains("nested.txt"));
+    assert!(app.message.is_empty(), "{}", app.message);
+
+    key(&mut app, KeyCode::Left);
+    let folded = screen(&mut app);
+    assert!(!folded.contains("child-module") && !folded.contains("child-checkout"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains(" child-module"));
+}
+
+#[test]
+fn arrows_unfold_folders_enter_children_and_move_back_to_the_parent() {
     let fixture = Fixture::new();
     fixture.write("group/file.txt", "new\n");
     let mut app = App::new(&fixture.repo);
 
     key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Right);
     assert!(screen(&mut app).contains("file.txt"));
+    key(&mut app, KeyCode::Right);
+    assert!(app.rows[app.cursor].node == super::Node::File("group/file.txt".into()));
+    key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Left);
     assert!(!screen(&mut app).contains("file.txt"));
     key(&mut app, KeyCode::Left);

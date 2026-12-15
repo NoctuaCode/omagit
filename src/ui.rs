@@ -32,8 +32,6 @@ use crate::{
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
-    Host(String),
-    Local,
     Project,
     Folder(PathBuf),
     File(PathBuf),
@@ -255,7 +253,7 @@ const DIRECT_BINDINGS: &[(&str, &str)] = &[
     ),
     ("j/k / ↑↓", "Move through the tree"),
     ("h / ←", "Fold or move to the parent"),
-    ("l / Enter", "Open a tree item or focus the diff"),
+    ("l / → / Enter", "Open a tree item or focus the diff"),
     ("Tab", "Focus the diff from the tree"),
     ("v", "Mark a file or folder"),
     ("Esc", "Clear tree marks"),
@@ -875,7 +873,7 @@ impl Picks {
 
 struct App {
     workspace: Option<Workspace>,
-    hosts: BTreeSet<String>,
+    submodules: BTreeSet<PathBuf>,
     status: Status,
     directory: Directory,
     rows: Vec<Row>,
@@ -962,7 +960,7 @@ impl App {
     fn new(directory: &Path) -> Self {
         let mut app = Self {
             workspace: Workspace::discover(directory),
-            hosts: desktop::hosts(),
+            submodules: BTreeSet::new(),
             status: Status::default(),
             directory: Directory::default(),
             rows: Vec::new(),
@@ -984,19 +982,24 @@ impl App {
             theme: Theme::new(),
         };
         app.refresh();
-        if let Some(index) = app.rows.iter().position(|row| row.node == Node::Project) {
-            app.cursor = index;
-        }
         app
     }
 
     fn refresh(&mut self) {
         if let Some(workspace) = &self.workspace {
-            match workspace.status() {
-                Ok(status) => {
+            match workspace
+                .status()
+                .and_then(|status| Ok((status, workspace.submodules()?)))
+            {
+                Ok((status, submodules)) => {
                     self.status = status;
+                    self.submodules = submodules;
                     self.directory = Directory::default();
-                    for path in self.status.paths.keys() {
+                    for path in self.status.paths.keys().chain(
+                        self.submodules
+                            .iter()
+                            .filter(|path| !self.status.paths.contains_key(*path)),
+                    ) {
                         self.directory.insert(path);
                     }
                     self.marks
@@ -1057,48 +1060,24 @@ impl App {
     fn rebuild(&mut self) {
         let focus = self.rows.get(self.cursor).map(|row| row.node.clone());
         let mut rows = Vec::new();
-        let host = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.host.as_ref())
-            .filter(|host| self.hosts.contains(*host));
-        for name in &self.hosts {
-            self.host_rows(&mut rows, Node::Host(name.clone()), host == Some(name));
-        }
-        if self.workspace.is_some() && host.is_none() {
-            self.host_rows(&mut rows, Node::Local, true);
+        if self.workspace.is_some() {
+            let expandable = !self.status.paths.is_empty() || !self.submodules.is_empty();
+            let open = expandable && self.open(&Node::Project);
+            rows.push(Row {
+                node: Node::Project,
+                depth: 0,
+                parent: None,
+                expandable,
+                open,
+            });
+            if open {
+                self.directory.rows(self, &mut rows, Path::new(""), 0);
+            }
         }
         self.rows = rows;
         self.cursor = focus
             .and_then(|node| self.rows.iter().position(|row| row.node == node))
             .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
-    }
-
-    fn host_rows(&self, rows: &mut Vec<Row>, node: Node, has_project: bool) {
-        let open = has_project && self.open(&node);
-        let parent = rows.len();
-        rows.push(Row {
-            node,
-            depth: 0,
-            parent: None,
-            expandable: has_project,
-            open,
-        });
-        if open {
-            let expandable = !self.status.paths.is_empty();
-            let open = expandable && self.open(&Node::Project);
-            let index = rows.len();
-            rows.push(Row {
-                node: Node::Project,
-                depth: 1,
-                parent: Some(parent),
-                expandable,
-                open,
-            });
-            if open {
-                self.directory.rows(self, rows, Path::new(""), index);
-            }
-        }
     }
 
     fn flip(&mut self, node: Node) {
@@ -1184,9 +1163,6 @@ impl App {
         let (Some(workspace), Some(node)) = (&self.workspace, focus) else {
             return;
         };
-        if !matches!(node, Node::File(_) | Node::Folder(_) | Node::Project) {
-            return;
-        }
         let mut patches = Vec::new();
         for (path, change) in self
             .status
@@ -2211,13 +2187,13 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('l') | KeyCode::Enter => {
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
                 if let Some(row) = focused {
                     match &row.node {
                         Node::File(_) => self.enter_preview(),
                         _ if row.open => self.cursor += 1,
                         _ if row.expandable => self.flip(row.node.clone()),
-                        _ => self.message = "No project or changes under this row".into(),
+                        _ => self.message = "No changes under this row.".into(),
                     }
                 }
             }
@@ -2297,7 +2273,6 @@ impl App {
                     let path = match &row.node {
                         Node::File(path) | Node::Folder(path) => workspace.root.join(path),
                         Node::Project => workspace.root.clone(),
-                        _ => return None,
                     };
                     self.message = match desktop::copy_path(&path) {
                         Ok(()) => format!("Copied {}", path_label(&path)),
@@ -2632,7 +2607,7 @@ impl App {
         let preview_title = if let Some((node, _)) = &self.preview {
             let name = match node {
                 Node::File(path) | Node::Folder(path) => path_label(path),
-                _ => self.project_name(),
+                Node::Project => self.project_name(),
             };
             let files = if matches!(node, Node::File(_)) {
                 String::new()
@@ -3006,16 +2981,16 @@ impl App {
         } else {
             [
                 (
-                    " ↑↓/jk Move  h/← Fold  l/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  ",
+                    " ↑↓/jk Move  h/← Fold  l/→/↵ Open  Tab Diff  v Mark  Space Stage/Unstage  d Discard  s Stash  ",
                     "  b Branch  f Fetch  p Pull  P Push  ^d/^u Scroll  q Quit ",
                     "c Commit",
                 ),
                 (
-                    " jk/↑↓  h/← Fold  l/↵ Open  v Mark  ␣ Stage±  d Discard  s Stash  ",
+                    " jk/↑↓  h/← Fold  l/→/↵ Open  v Mark  ␣ Stage±  d Discard  s Stash  ",
                     "  b Branch  f Fetch  p Pull  P Push  q Quit ",
                     "c Commit",
                 ),
-                (" jk↑↓ h l↵ v ␣ d s ", " b f/p/P q ", "c"),
+                (" jk↑↓ h← l→↵ v ␣ d s ", " b f/p/P q ", "c"),
             ]
         };
         for (start, end, label) in candidates {
@@ -3042,7 +3017,7 @@ impl App {
             .bg(palette.surface(self.settings.transparent));
         if self.rows.is_empty() {
             frame.render_widget(
-                Paragraph::new("No hosts").style(base.fg(palette.muted)),
+                Paragraph::new("No Git checkout").style(base.fg(palette.muted)),
                 area,
             );
             return;
@@ -3050,8 +3025,6 @@ impl App {
         let start = self.cursor.saturating_sub(height - 1);
         for (offset, row) in self.rows[start..].iter().take(height).enumerate() {
             let (icon, icon_color, name, badge, color) = match &row.node {
-                Node::Host(name) => ("󰒋", None, name.clone(), "", palette.accent),
-                Node::Local => ("󰌢", None, "Local".into(), "", palette.accent),
                 Node::Project => ("", None, self.project_name(), "", palette.accent),
                 Node::Folder(path) => {
                     let changes = self
@@ -3069,14 +3042,20 @@ impl App {
                     )
                 }
                 Node::File(path) => {
-                    let change = &self.status.paths[path];
-                    let (icon, icon_color) = file_icon(path);
+                    let change = self.status.paths.get(path);
+                    let is_repository = self.submodules.contains(path)
+                        || change.is_some_and(Change::is_nested_repository);
+                    let (icon, icon_color) = if is_repository {
+                        ("", None)
+                    } else {
+                        file_icon(path)
+                    };
                     (
                         icon,
                         icon_color,
                         path_label(Path::new(path.file_name().expect("file name"))),
-                        change.badge(),
-                        stage_color(palette, [change]),
+                        change.map_or("", Change::badge),
+                        change.map_or(palette.accent, |change| stage_color(palette, [change])),
                     )
                 }
             };

@@ -161,6 +161,7 @@ fn glab_config() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+#[expect(dead_code, reason = "retained for hosted project discovery")]
 pub fn hosts() -> BTreeSet<String> {
     let gh = directory("GH_CONFIG_DIR")
         .or_else(|| {

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Write},
@@ -25,6 +25,10 @@ impl Change {
 
     pub fn unstaged(&self) -> bool {
         self.worktree != 0 || self.untracked || self.conflict
+    }
+
+    pub fn is_nested_repository(&self) -> bool {
+        self.nested
     }
 
     pub fn badge(&self) -> &'static str {
@@ -258,19 +262,29 @@ pub(crate) struct CherryPick {
 
 pub(crate) struct Workspace {
     pub root: PathBuf,
-    pub host: Option<String>,
 }
 
 impl Workspace {
     pub fn discover(directory: &Path) -> Option<Self> {
         let output = checked(git(directory).args(["rev-parse", "--show-toplevel"])).ok()?;
         let root = PathBuf::from(OsStr::from_bytes(output.strip_suffix(b"\n")?));
-        let host = remote_host(&root);
-        Some(Self { root, host })
+        Some(Self { root })
     }
 
     fn git(&self) -> Command {
         git(&self.root)
+    }
+
+    pub fn submodules(&self) -> io::Result<BTreeSet<PathBuf>> {
+        let index = checked(self.git().args(["ls-files", "--stage", "-z"]))?;
+        Ok(index
+            .split(|&byte| byte == 0)
+            .filter_map(|entry| {
+                let gitlink = entry.strip_prefix(b"160000 ")?;
+                let path = gitlink.splitn(2, |&byte| byte == b'\t').nth(1)?;
+                Some(PathBuf::from(OsStr::from_bytes(path)))
+            })
+            .collect())
     }
 
     pub fn status(&self) -> io::Result<Status> {
@@ -365,7 +379,7 @@ impl Workspace {
         if change.worktree != 0 || change.conflict {
             push(Layer::Unstaged, self.diff(path, &[], false)?);
         }
-        if change.untracked {
+        if change.untracked && !change.nested {
             self.validate_leaf(path)?;
             push(Layer::Untracked, self.diff(path, &["--no-index"], true)?);
         }
@@ -1131,7 +1145,6 @@ impl Workspace {
         let tip = tip.to_owned();
         let workspace = Self {
             root: self.root.clone(),
-            host: None,
         };
         let (applied, progress) = mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || {
@@ -1700,7 +1713,8 @@ impl Drop for ScratchIndex {
     }
 }
 
-fn remote_host(root: &Path) -> Option<String> {
+#[expect(dead_code, reason = "retained for hosted project discovery")]
+pub(crate) fn remote_host(root: &Path) -> Option<String> {
     let urls =
         checked(git(root).args(["config", "--null", "--get-regexp", r"^remote\..*\.url$"])).ok()?;
     urls.split(|&b| b == 0)
