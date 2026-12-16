@@ -190,18 +190,18 @@ fn pipeline_tab_can_open_and_return_to_other_tabs_without_a_workspace() {
     let fixture = Fixture::new();
     let mut app = App::new(&fixture.root.join("missing"));
     key(&mut app, KeyCode::Char('4'));
-    assert!(screen(&mut app).contains("Open a GitLab repository"));
+    assert!(screen(&mut app).contains("Open a hosted repository"));
     key(&mut app, KeyCode::Char('?'));
     app.paste("job artifact");
-    assert!(screen(&mut app).contains("download the selected job"));
+    assert!(screen(&mut app).contains("Download the selected job artifact"));
     key(&mut app, KeyCode::Esc);
 
     key(&mut app, KeyCode::Char('2'));
     assert!(app.history.is_some());
     key(&mut app, KeyCode::Char('4'));
-    assert!(screen(&mut app).contains("Open a GitLab repository"));
+    assert!(screen(&mut app).contains("Open a hosted repository"));
     key(&mut app, KeyCode::Char('1'));
-    assert!(!screen(&mut app).contains("Open a GitLab repository"));
+    assert!(!screen(&mut app).contains("Open a hosted repository"));
 }
 
 #[test]

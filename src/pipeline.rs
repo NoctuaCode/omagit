@@ -15,26 +15,38 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     desktop::{self, Palette},
-    review::pipeline_api::{Action, Client, Job, Pipeline},
+    review::pipeline_api::{Action, Artifact, Client, Job, Kind, Pipeline},
 };
 
 mod view;
 
 pub(crate) const BINDINGS: &[(&str, &str)] = &[
-    ("4", "Show all pipelines for the current GitLab project"),
-    ("Enter / Esc", "Pipelines: open jobs or logs / go back"),
-    ("↑↓ / j/k", "Pipelines: move selection or scroll logs"),
+    (
+        "4",
+        "Show GitLab Pipelines or GitHub Actions for the current repository",
+    ),
+    (
+        "Enter / Esc",
+        "Pipelines / Actions: open jobs or logs / go back",
+    ),
+    (
+        "↑↓ / j/k",
+        "Pipelines / Actions: move selection or scroll logs",
+    ),
     (
         "Tab",
-        "Pipelines: switch between jobs, artifacts, and open logs",
+        "Pipelines / Actions: switch between jobs, artifacts, and logs",
     ),
-    ("s", "Pipelines: start a manual job"),
-    ("r", "Pipelines: restart a finished job"),
-    ("x", "Pipelines: cancel a queued or running job"),
-    ("v", "Pipelines: add or replace a variable for a manual job"),
-    ("d", "Pipelines: download the selected job artifact"),
-    ("y", "Pipelines: copy open job logs"),
-    ("R", "Pipelines: refresh the pipeline list or open job log"),
+    ("s", "GitLab: start a manual job"),
+    ("r", "Pipelines / Actions: rerun a finished job"),
+    ("x", "Cancel a GitLab job or a GitHub workflow run"),
+    ("v", "GitLab: add or replace a variable for a manual job"),
+    (
+        "d",
+        "Download the selected job artifact (GitLab) or run artifact (GitHub)",
+    ),
+    ("y", "Pipelines / Actions: copy open job logs"),
+    ("R", "Pipelines / Actions: refresh the list or open job log"),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -52,10 +64,12 @@ enum Modal {
 }
 
 enum Reply {
+    Discover(io::Result<Client>),
     List(io::Result<(Client, Vec<Pipeline>)>),
     Jobs(u64, io::Result<Vec<Job>>),
+    Artifacts(u64, io::Result<Vec<Artifact>>),
     Trace(u64, io::Result<String>),
-    Change(Action, io::Result<(Job, io::Result<Pipeline>)>),
+    Change(Action, io::Result<(Option<Job>, io::Result<Pipeline>)>),
     Download(io::Result<PathBuf>),
 }
 
@@ -63,13 +77,18 @@ enum Reply {
 pub(crate) struct Pipelines {
     root: Option<PathBuf>,
     client: Option<Client>,
+    discovered: Option<Client>,
+    discover_needed: bool,
+    kind: Kind,
     scope: String,
-    list_needed: bool,
     pipelines: Vec<Pipeline>,
     jobs: Vec<Job>,
     pipeline_cursor: usize,
     job_cursor: usize,
     artifact_cursor: usize,
+    run_artifacts: Vec<Artifact>,
+    run_artifacts_loaded: bool,
+    artifact_error: Option<String>,
     focus: Focus,
     loaded_pipeline: Option<u64>,
     trace_job: Option<u64>,
@@ -93,10 +112,37 @@ impl Pipelines {
                 root: root.map(Path::to_path_buf),
                 ..Self::default()
             };
-            self.list_needed = root.is_some();
+            self.discover_needed = root.is_some();
         }
         if root.is_none() {
-            self.status = "Open a GitLab repository to view its pipelines.".into();
+            self.status = "Open a hosted repository to view its CI runs.".into();
+        }
+    }
+
+    pub(crate) fn tab_title(&self) -> &'static str {
+        match self.kind {
+            Kind::Gitlab => " 4 Pipelines ",
+            Kind::Github => " 4 Actions ",
+        }
+    }
+
+    fn runs_label(&self) -> &'static str {
+        match self.kind {
+            Kind::Gitlab => "pipelines",
+            Kind::Github => "workflow runs",
+        }
+    }
+
+    fn cancel_is_run(&self, action: Action) -> bool {
+        self.kind == Kind::Github && matches!(action, Action::Cancel)
+    }
+
+    fn artifacts(&self) -> &[Artifact] {
+        if self.kind == Kind::Github {
+            &self.run_artifacts
+        } else {
+            self.selected_job()
+                .map_or(&[], |job| job.artifacts.as_slice())
         }
     }
 
@@ -113,19 +159,31 @@ impl Pipelines {
     }
 
     pub(crate) fn bindings(&self, width: u16, palette: Palette) -> Line<'static> {
-        let full = match self.focus {
-            Focus::Pipelines => " ↑↓/jk Select pipeline  Enter Jobs  R Refresh  ? Keys ",
-            Focus::Jobs => {
-                " ↵ Logs  Esc Back  s Start  r Retry  x Cancel  v Vars  d Save  Tab Focus  ? Keys "
-            }
-            Focus::Artifacts => " ↑↓/jk Select artifact  ↵/d Download  Tab Jobs  Esc Back  ? Keys ",
-            Focus::Log => " ↑↓/jk Scroll  ←→ Pan  Esc Back  y Copy  R Refresh  Tab Focus  ? Keys ",
-        };
-        let short = match self.focus {
-            Focus::Pipelines => " ↵ Jobs  R Refresh  ? Keys ",
-            Focus::Jobs => " ↵ Logs  s Start  r Retry  x Cancel  v Vars  d Save  ? Keys ",
-            Focus::Artifacts => " ↵ Save  Esc Back  ? Keys ",
-            Focus::Log => " y Copy  R Refresh  Esc Back  ? Keys ",
+        let (full, short) = match (self.kind, self.focus) {
+            (Kind::Github, Focus::Pipelines) => (
+                " ↑↓/jk Select run  Enter Jobs  x Cancel run  R Refresh  ? Keys ",
+                " ↵ Jobs  x Cancel run  R Refresh  ? Keys ",
+            ),
+            (Kind::Github, Focus::Jobs) => (
+                " ↵ Logs  Esc Back  r Rerun job  x Cancel run  d Save  Tab Focus  ? Keys ",
+                " ↵ Logs  r Rerun job  x Cancel run  ? Keys ",
+            ),
+            (Kind::Gitlab, Focus::Pipelines) => (
+                " ↑↓/jk Select pipeline  Enter Jobs  R Refresh  ? Keys ",
+                " ↵ Jobs  R Refresh  ? Keys ",
+            ),
+            (Kind::Gitlab, Focus::Jobs) => (
+                " ↵ Logs  Esc Back  s Start  r Retry  x Cancel  v Vars  d Save  Tab Focus  ? Keys ",
+                " ↵ Logs  s Start  r Retry  x Cancel  v Vars  d Save  ? Keys ",
+            ),
+            (_, Focus::Artifacts) => (
+                " ↑↓/jk Select artifact  ↵/d Download  Tab Jobs  Esc Back  ? Keys ",
+                " ↵ Save  Esc Back  ? Keys ",
+            ),
+            (_, Focus::Log) => (
+                " ↑↓/jk Scroll  ←→ Pan  Esc Back  y Copy  R Refresh  Tab Focus  ? Keys ",
+                " y Copy  R Refresh  Esc Back  ? Keys ",
+            ),
         };
         let hint = [full, short, " ? Keys "]
             .into_iter()
@@ -157,6 +215,9 @@ impl Pipelines {
         self.jobs.clear();
         self.job_cursor = 0;
         self.artifact_cursor = 0;
+        self.run_artifacts.clear();
+        self.run_artifacts_loaded = false;
+        self.artifact_error = None;
         self.loaded_pipeline = None;
         self.job_error = None;
         self.variables.clear();
@@ -176,17 +237,26 @@ impl Pipelines {
             self.changing = false;
             dirty = true;
         }
-        if !active || self.busy() {
+        if self.busy() {
             return dirty;
         }
-        if self.list_needed
+        if self.discover_needed
             && let Some(root) = self.root.clone()
         {
-            self.list_needed = false;
-            self.status = "Loading project pipelines…".into();
+            self.discover_needed = false;
+            self.pending = Some(thread::spawn(move || {
+                Reply::Discover(Client::discover(&root))
+            }));
+            return true;
+        }
+        if !active || self.modal.is_some() {
+            return dirty;
+        }
+        if let Some(project) = self.discovered.take() {
+            self.status = format!("Loading {}…", self.runs_label());
             self.pending = Some(thread::spawn(move || {
                 Reply::List((|| {
-                    let client = Client::connect(&root)?;
+                    let client = project.authenticate()?;
                     let pipelines = client.pipelines()?;
                     Ok((client, pipelines))
                 })())
@@ -205,6 +275,14 @@ impl Pipelines {
                 self.pending = Some(thread::spawn(move || {
                     Reply::Trace(id, client.log(id).map(clean_trace))
                 }));
+            } else if self.kind == Kind::Github
+                && self.focus != Focus::Pipelines
+                && !self.run_artifacts_loaded
+            {
+                let client = client.clone();
+                self.pending = Some(thread::spawn(move || {
+                    Reply::Artifacts(id, client.run_artifacts(id))
+                }));
             } else {
                 return dirty;
             }
@@ -216,6 +294,26 @@ impl Pipelines {
 
     fn finish(&mut self, reply: Reply) {
         match reply {
+            Reply::Discover(Ok(project)) => {
+                let scope = project.scope();
+                let kind = project.kind();
+                if self.scope != scope || self.kind != kind {
+                    self.pipelines.clear();
+                    self.pipeline_cursor = 0;
+                    self.clear_jobs();
+                }
+                self.scope = scope;
+                self.kind = kind;
+                self.discovered = Some(project);
+            }
+            Reply::Discover(Err(error)) => {
+                self.discovered = None;
+                self.client = None;
+                self.pipelines.clear();
+                self.scope.clear();
+                self.kind = Kind::default();
+                self.status = format!("Could not identify a hosted repository: {error}");
+            }
             Reply::List(Ok((client, pipelines))) => {
                 let selected = self.selected_pipeline();
                 self.pipeline_cursor = pipelines
@@ -223,11 +321,14 @@ impl Pipelines {
                     .position(|pipeline| Some(pipeline.id) == selected)
                     .unwrap_or_else(|| self.pipeline_cursor.min(pipelines.len().saturating_sub(1)));
                 self.pipelines = pipelines;
-                self.scope = client.scope();
                 self.client = Some(client);
                 self.status.clear();
             }
-            Reply::List(Err(error)) => self.status = format!("Could not load pipelines: {error}"),
+            Reply::List(Err(error)) => {
+                self.pipelines.clear();
+                self.client = None;
+                self.status = format!("Could not load {}: {error}", self.runs_label());
+            }
             Reply::Jobs(id, result)
                 if self.selected_pipeline() == Some(id) && self.loaded_pipeline == Some(id) =>
             {
@@ -236,24 +337,36 @@ impl Pipelines {
                     Err(error) => self.job_error = Some(format!("Could not load jobs: {error}")),
                 }
             }
+            Reply::Artifacts(id, result)
+                if self.selected_pipeline() == Some(id) && self.loaded_pipeline == Some(id) =>
+            {
+                self.run_artifacts_loaded = true;
+                match result {
+                    Ok(artifacts) => self.run_artifacts = artifacts,
+                    Err(error) => {
+                        self.artifact_error = Some(format!("Could not load run artifacts: {error}"))
+                    }
+                }
+            }
             Reply::Trace(id, result) if self.trace_job == Some(id) => match result {
                 Ok(trace) => self.trace = Some(trace),
                 Err(error) => self.trace_error = Some(format!("Could not load logs: {error}")),
             },
             Reply::Change(action, Ok((job, pipeline))) => {
-                if let Some(old) = self.jobs.get_mut(self.job_cursor) {
-                    *old = job;
+                if let Some(job) = job {
+                    self.jobs[self.job_cursor] = job;
+                    self.variables.clear();
+                    self.artifact_cursor = 0;
+                    if self.focus == Focus::Artifacts && self.artifacts().is_empty() {
+                        self.focus = Focus::Jobs;
+                    }
+                    self.clear_trace();
+                } else {
+                    self.clear_jobs();
+                    if self.focus != Focus::Pipelines {
+                        self.focus = Focus::Jobs;
+                    }
                 }
-                self.variables.clear();
-                self.artifact_cursor = 0;
-                if self.focus == Focus::Artifacts
-                    && self
-                        .selected_job()
-                        .is_some_and(|job| job.artifacts.is_empty())
-                {
-                    self.focus = Focus::Jobs;
-                }
-                self.clear_trace();
                 self.status = format!("{} request accepted.", action_label(action));
                 match pipeline {
                     Ok(pipeline) => {
@@ -263,7 +376,7 @@ impl Pipelines {
                     }
                     Err(error) => self
                         .status
-                        .push_str(&format!(" Pipeline status could not refresh: {error}")),
+                        .push_str(&format!(" CI status could not refresh: {error}")),
                 }
             }
             Reply::Change(action, Err(error)) => {
@@ -275,7 +388,7 @@ impl Pipelines {
             Reply::Download(Err(error)) => {
                 self.status = format!("Artifact download failed: {error}")
             }
-            Reply::Jobs(..) | Reply::Trace(..) => (),
+            Reply::Jobs(..) | Reply::Artifacts(..) | Reply::Trace(..) => (),
         }
     }
 
@@ -322,9 +435,7 @@ impl Pipelines {
                 }
             },
             KeyCode::Tab | KeyCode::BackTab => {
-                let has_artifact = self
-                    .selected_job()
-                    .is_some_and(|job| !job.artifacts.is_empty());
+                let has_artifact = !self.artifacts().is_empty();
                 let has_log = self.trace_job.is_some();
                 let backwards = key.code == KeyCode::BackTab;
                 self.focus = match (self.focus, backwards) {
@@ -351,7 +462,7 @@ impl Pipelines {
                 } else if self.root.is_some() {
                     self.focus = Focus::Pipelines;
                     self.clear_jobs();
-                    self.list_needed = true;
+                    self.discover_needed = true;
                 } else {
                     self.open(None);
                 }
@@ -360,7 +471,9 @@ impl Pipelines {
             KeyCode::Char('r') => self.confirm(Action::Restart),
             KeyCode::Char('x') => self.confirm(Action::Cancel),
             KeyCode::Char('v') => {
-                if self.focus != Focus::Pipelines {
+                if self.kind == Kind::Github {
+                    self.status = "GitHub does not accept variables for individual jobs.".into();
+                } else if self.focus != Focus::Pipelines {
                     match self.selected_job() {
                         Some(job) if job.status == "manual" => {
                             self.modal = Some(Modal::Variables {
@@ -419,10 +532,8 @@ impl Pipelines {
             }
             Focus::Log => self.log_scroll = step(self.log_scroll),
             Focus::Artifacts => {
-                if let Some(job) = self.selected_job() {
-                    self.artifact_cursor =
-                        step(self.artifact_cursor).min(job.artifacts.len().saturating_sub(1));
-                }
+                self.artifact_cursor =
+                    step(self.artifact_cursor).min(self.artifacts().len().saturating_sub(1));
             }
         }
     }
@@ -459,17 +570,36 @@ impl Pipelines {
     }
 
     fn confirm(&mut self, action: Action) {
-        if self.focus == Focus::Pipelines || self.busy() {
+        let run_action = self.cancel_is_run(action);
+        if self.busy()
+            || self.discover_needed
+            || self.discovered.is_some()
+            || self.focus == Focus::Pipelines && !run_action
+        {
             return;
         }
-        let Some(job) = self.selected_job() else {
+        let Some(run) = self.pipelines.get(self.pipeline_cursor) else {
             return;
         };
-        let status = job.status.as_str();
-        let allowed = match action {
-            Action::Start => status == "manual",
-            Action::Restart => matches!(status, "success" | "failed" | "canceled"),
-            Action::Cancel => matches!(
+        let status = if run_action {
+            run.status.as_str()
+        } else if let Some(job) = self.selected_job() {
+            job.status.as_str()
+        } else {
+            return;
+        };
+        let allowed = match (self.kind, action) {
+            (Kind::Github, Action::Start) => {
+                self.status = "GitHub starts jobs through workflow runs, not individually.".into();
+                return;
+            }
+            (Kind::Github, Action::Cancel) => github_active(status),
+            (Kind::Github, Action::Restart) => {
+                github_finished(status) && github_finished(&run.status)
+            }
+            (Kind::Gitlab, Action::Start) => status == "manual",
+            (Kind::Gitlab, Action::Restart) => matches!(status, "success" | "failed" | "canceled"),
+            (Kind::Gitlab, Action::Cancel) => matches!(
                 status,
                 "created"
                     | "scheduled"
@@ -484,24 +614,33 @@ impl Pipelines {
             self.confirm_shown = false;
             self.modal = Some(Modal::Confirm { action });
         } else {
-            self.status = if matches!(action, Action::Start) && status == "pending" {
-                "This job is already queued for a GitLab runner.".into()
-            } else {
-                format!(
-                    "Cannot {} a {status} job.",
-                    action_label(action).to_ascii_lowercase()
-                )
+            self.status = match (self.kind, action) {
+                (Kind::Github, Action::Restart) => {
+                    "Wait for the workflow run to finish before rerunning a job.".into()
+                }
+                (Kind::Gitlab, Action::Start) if status == "pending" => {
+                    "This job is already queued for a GitLab runner.".into()
+                }
+                _ => format!(
+                    "Cannot {} a {status} {}.",
+                    action_label(action).to_ascii_lowercase(),
+                    if run_action { "workflow run" } else { "job" }
+                ),
             };
         }
     }
 
     fn change(&mut self, action: Action) {
-        let (Some(client), Some(pipeline), Some(job)) =
-            (&self.client, self.selected_pipeline(), self.selected_job())
-        else {
+        let (Some(client), Some(pipeline)) = (&self.client, self.selected_pipeline()) else {
             return;
         };
-        let id = job.id;
+        let (job, target, id) = if self.cancel_is_run(action) {
+            (None, "workflow run", pipeline)
+        } else if let Some(job) = self.selected_job() {
+            (Some(job.id), "job", job.id)
+        } else {
+            return;
+        };
         let client = client.clone();
         let variables = if matches!(action, Action::Start) {
             self.variables.clone().into_iter().collect()
@@ -509,12 +648,12 @@ impl Pipelines {
             Vec::new()
         };
         self.changing = true;
-        self.status = format!("{} job #{id}…", action_label(action));
+        self.status = format!("{} {target} #{id}…", action_label(action));
         self.pending = Some(thread::spawn(move || {
             Reply::Change(
                 action,
                 client
-                    .change(id, action, variables)
+                    .change(pipeline, job, action, variables)
                     .map(|job| (job, client.pipeline(pipeline))),
             )
         }));
@@ -524,21 +663,58 @@ impl Pipelines {
         if self.focus == Focus::Pipelines || self.busy() {
             return;
         }
-        let (Some(client), Some(root), Some(job)) = (&self.client, &self.root, self.selected_job())
-        else {
+        let (Some(client), Some(root)) = (&self.client, &self.root) else {
             return;
         };
-        let Some(artifact) = job.artifacts.get(self.artifact_cursor).cloned() else {
-            self.status = "This job has no downloadable artifacts.".into();
+        let Some(artifact) = self.artifacts().get(self.artifact_cursor).cloned() else {
+            self.status = if self.kind == Kind::Github {
+                "No downloadable workflow run artifacts."
+            } else {
+                "This job has no downloadable artifacts."
+            }
+            .into();
             return;
         };
-        let (client, root, id) = (client.clone(), root.clone(), job.id);
-        self.status = format!("Downloading artifacts for job #{id}…");
+        let id = match self.kind {
+            Kind::Github => self.selected_pipeline(),
+            Kind::Gitlab => self.selected_job().map(|job| job.id),
+        };
+        let Some(id) = id else {
+            return;
+        };
+        let (client, root) = (client.clone(), root.clone());
+        self.status = format!(
+            "Downloading {}…",
+            crate::preview::safe_text(artifact.filename.as_bytes())
+        );
         self.changing = true;
         self.pending = Some(thread::spawn(move || {
             Reply::Download(client.download(id, &artifact, &root))
         }));
     }
+}
+
+fn github_active(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "in_progress" | "pending" | "waiting" | "requested"
+    )
+}
+
+fn github_finished(status: &str) -> bool {
+    matches!(
+        status,
+        "completed"
+            | "success"
+            | "failure"
+            | "cancelled"
+            | "timed_out"
+            | "skipped"
+            | "neutral"
+            | "stale"
+            | "startup_failure"
+            | "action_required"
+    )
 }
 
 fn action_label(action: Action) -> &'static str {
@@ -609,6 +785,7 @@ mod tests {
         let mut tab = Pipelines {
             pipelines: vec![Pipeline {
                 id: 9,
+                name: None,
                 status: "running".into(),
                 reference: "main".into(),
             }],
@@ -617,9 +794,10 @@ mod tests {
                     id: 7,
                     name: "deploy".into(),
                     status: "manual".into(),
-                    artifacts: vec![crate::review::pipeline_api::Artifact {
+                    artifacts: vec![Artifact {
                         filename: "build.zip".into(),
                         kind: "archive",
+                        github_id: None,
                     }],
                 },
                 Job {
@@ -656,6 +834,46 @@ mod tests {
         key(&mut tab, KeyCode::Char('s'));
         assert!(tab.status.contains("already queued"));
         assert!(!tab.modal());
+    }
+
+    #[test]
+    fn actions_cancel_targets_the_run_and_rerun_waits_for_its_completion() {
+        let mut tab = Pipelines {
+            kind: Kind::Github,
+            pipelines: vec![Pipeline {
+                id: 42,
+                name: Some("Build".into()),
+                reference: "main".into(),
+                status: "in_progress".into(),
+            }],
+            jobs: vec![Job {
+                id: 17,
+                name: "tests".into(),
+                status: "failure".into(),
+                artifacts: Vec::new(),
+            }],
+            ..Pipelines::default()
+        };
+        let key = |tab: &mut Pipelines, code| tab.key(KeyEvent::new(code, KeyModifiers::NONE));
+        key(&mut tab, KeyCode::Char('x'));
+        assert!(
+            matches!(&tab.modal, Some(Modal::Confirm { action }) if tab.cancel_is_run(*action))
+        );
+        key(&mut tab, KeyCode::Esc);
+        key(&mut tab, KeyCode::Enter);
+        key(&mut tab, KeyCode::Char('r'));
+        assert!(tab.modal.is_none() && tab.status.contains("workflow run to finish"));
+        tab.pipelines[0].status = "failure".into();
+        key(&mut tab, KeyCode::Char('r'));
+        assert!(matches!(
+            tab.modal,
+            Some(Modal::Confirm {
+                action: Action::Restart
+            })
+        ));
+        key(&mut tab, KeyCode::Esc);
+        key(&mut tab, KeyCode::Char('v'));
+        assert!(tab.modal.is_none());
     }
 
     #[test]

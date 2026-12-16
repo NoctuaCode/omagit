@@ -1004,6 +1004,11 @@ impl App {
             theme: Theme::new(),
         };
         app.refresh();
+        app.pipelines.open(
+            app.workspace
+                .as_ref()
+                .map(|workspace| workspace.root.as_path()),
+        );
         app
     }
 
@@ -2136,11 +2141,6 @@ impl App {
                     self.in_reviews = false;
                     self.in_pipelines = true;
                     self.message.clear();
-                    self.pipelines.open(
-                        self.workspace
-                            .as_ref()
-                            .map(|workspace| workspace.root.as_path()),
-                    );
                     return false;
                 }
                 _ => (),
@@ -2653,7 +2653,7 @@ impl App {
             ),
             (" 2 Branches ", self.history.is_some()),
             (" 3 Reviews ", self.in_reviews),
-            (" 4 Pipelines ", self.in_pipelines),
+            (self.pipelines.tab_title(), self.in_pipelines),
         ];
         let outer = Block::bordered()
             .style(base)

@@ -262,7 +262,7 @@ impl Project {
         Ok(github_string(&request, "node_id")?.to_owned())
     }
 
-    fn github_repo(&self) -> io::Result<String> {
+    pub(super) fn github_repo(&self) -> io::Result<String> {
         let (owner, repo) = self
             .path
             .split_once('/')

@@ -8,7 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
-use super::{Focus, Modal, Pipelines, action_label};
+use super::{Focus, Kind, Modal, Pipelines, action_label};
 use crate::{
     config::Settings,
     desktop::{Palette, mix},
@@ -63,6 +63,7 @@ impl Pipelines {
             palette,
         };
         let busy = self.busy();
+        let github = self.kind == Kind::Github;
         let pipeline = self.pipelines.get(self.pipeline_cursor);
         let in_pipelines = self.focus == Focus::Pipelines;
         let status = if self.status.is_empty() && busy {
@@ -90,26 +91,37 @@ impl Pipelines {
         let job_message = if let Some(error) = self.job_error.as_deref() {
             error
         } else if pipeline.is_none() {
-            "No pipeline selected."
+            if github {
+                "No workflow run selected."
+            } else {
+                "No pipeline selected."
+            }
         } else if !jobs_loaded || busy && jobs.is_empty() {
             "Loading jobs…"
+        } else if github {
+            "No jobs in this run."
         } else {
             "No jobs in this pipeline."
         };
         let job = self.selected_job().filter(|_| jobs_loaded);
 
         if in_pipelines {
+            let heading = if github { "Workflow runs" } else { "Pipelines" };
             let title = if self.scope.is_empty() {
-                Cow::Borrowed("Pipelines")
+                Cow::Borrowed(heading)
             } else {
-                Cow::Owned(format!("Pipelines · {}", safe_text(self.scope.as_bytes())))
+                Cow::Owned(format!("{heading} · {}", safe_text(self.scope.as_bytes())))
             };
             let area = panel(frame, left, Borders::TOP, &title, true, colors);
             if self.pipelines.is_empty() {
                 let message = if !status.is_empty() && !busy {
                     status
+                } else if busy && github {
+                    "Loading workflow runs…"
                 } else if busy {
                     "Loading pipelines…"
+                } else if github {
+                    "No workflow runs. Press R to refresh."
                 } else {
                     "No pipelines. Press R to refresh."
                 };
@@ -117,12 +129,17 @@ impl Pipelines {
             }
             for (y, index) in visible(area, self.pipelines.len(), self.pipeline_cursor) {
                 let pipeline = &self.pipelines[index];
-                let reference = safe_text(pipeline.reference.as_bytes());
+                let name = if github {
+                    pipeline.name.as_deref().unwrap_or(&pipeline.reference)
+                } else {
+                    &pipeline.reference
+                };
+                let name = safe_text(name.as_bytes());
                 frame.render_widget(
                     status_row(
                         &pipeline.status,
-                        &reference,
-                        Some(pipeline.id),
+                        &name,
+                        (!github).then_some(pipeline.id),
                         index == self.pipeline_cursor,
                         colors,
                     ),
@@ -130,13 +147,27 @@ impl Pipelines {
                 );
             }
         } else {
-            let artifacts = job.map_or(&[][..], |job| job.artifacts.as_slice());
+            let artifacts = if github || jobs_loaded {
+                self.artifacts()
+            } else {
+                &[]
+            };
+            let artifact_message = if github && pipeline.is_some() && artifacts.is_empty() {
+                let empty = if self.run_artifacts_loaded {
+                    "No run artifacts."
+                } else {
+                    "Loading run artifacts…"
+                };
+                Some(self.artifact_error.as_deref().unwrap_or(empty))
+            } else {
+                None
+            };
             let artifact_focused = self.focus == Focus::Artifacts;
-            let artifact_height = if !artifacts.is_empty()
+            let artifact_height = if (!artifacts.is_empty() || artifact_message.is_some())
                 && (left.height >= 4 || artifact_focused && left.height >= 2)
             {
                 let limit = (left.height / 2).max(2);
-                1 + artifacts.len().min(usize::from(limit - 1)) as u16
+                1 + artifacts.len().max(1).min(usize::from(limit - 1)) as u16
             } else {
                 0
             };
@@ -153,25 +184,29 @@ impl Pipelines {
                 notice(frame, area, job_message, colors.muted());
             }
             for (y, index) in visible(area, jobs.len(), self.job_cursor) {
+                let job = &jobs[index];
                 let selected = index == self.job_cursor;
-                frame.render_widget(
-                    Line::from(vec![
-                        selection_mark(selected, colors),
-                        Span::raw(safe_text(jobs[index].name.as_bytes())),
-                    ])
-                    .style(colors.row(selected)),
-                    row(area, y),
-                );
+                let name = safe_text(job.name.as_bytes());
+                let line = if github {
+                    status_row(&job.status, &name, None, selected, colors)
+                } else {
+                    Line::from(vec![selection_mark(selected, colors), Span::raw(name)])
+                        .style(colors.row(selected))
+                };
+                frame.render_widget(line, row(area, y));
             }
             if artifact_height > 0 {
                 let area = panel(
                     frame,
                     Rect::new(left.x, left.bottom(), left.width, artifact_height),
                     Borders::TOP,
-                    "Artifacts",
+                    if github { "Run artifacts" } else { "Artifacts" },
                     artifact_focused,
                     colors,
                 );
+                if let Some(message) = artifact_message {
+                    notice(frame, area, message, colors.muted());
+                }
                 for (y, index) in visible(area, artifacts.len(), self.artifact_cursor) {
                     let artifact = &artifacts[index];
                     let selected = artifact_focused && index == self.artifact_cursor;
@@ -204,7 +239,16 @@ impl Pipelines {
             );
             self.draw_log(frame, area, colors);
         } else {
-            let title = if in_pipelines && !self.scope.is_empty() {
+            let title = if github {
+                pipeline.map_or(Cow::Borrowed("Run jobs"), |pipeline| {
+                    let name = pipeline.name.as_deref().unwrap_or(&pipeline.reference);
+                    Cow::Owned(format!(
+                        "Run #{} · {}",
+                        pipeline.id,
+                        safe_text(name.as_bytes())
+                    ))
+                })
+            } else if in_pipelines && !self.scope.is_empty() {
                 Cow::Owned(format!(
                     "Pipeline jobs · {}",
                     safe_text(self.scope.as_bytes())
@@ -214,7 +258,22 @@ impl Pipelines {
             } else {
                 Cow::Borrowed("Jobs")
             };
-            let area = panel(frame, right, borders, &title, false, colors);
+            let mut area = panel(frame, right, borders, &title, false, colors);
+            if github
+                && area.height > 1
+                && let Some(pipeline) = pipeline.filter(|pipeline| pipeline.name.is_some())
+            {
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::raw("Branch: "),
+                        Span::raw(safe_text(pipeline.reference.as_bytes())),
+                    ])
+                    .style(colors.muted()),
+                    row(area, 0),
+                );
+                area.y += 1;
+                area.height -= 1;
+            }
             if jobs.is_empty() {
                 notice(frame, area, job_message, colors.muted());
             }
@@ -300,6 +359,9 @@ impl Pipelines {
         frame.render_widget(Clear, area);
         let (title, help) = match modal {
             Modal::Variables { .. } => (" Job variable ", " Enter Save · Esc Back "),
+            Modal::Confirm { action } if self.cancel_is_run(*action) => {
+                (" Confirm run cancellation ", " Enter Confirm · Esc Back ")
+            }
             Modal::Confirm { .. } => (" Confirm job action ", " Enter Confirm · Esc Back "),
         };
         let block = Block::bordered()
@@ -344,11 +406,21 @@ impl Pipelines {
                 );
             }
             Modal::Confirm { action } => {
-                let Some(job) = self.selected_job() else {
-                    return;
+                let label = action_label(*action);
+                let (target, name) = if self.cancel_is_run(*action) {
+                    let Some(run) = self.pipelines.get(self.pipeline_cursor) else {
+                        return;
+                    };
+                    (
+                        format!("{label} workflow run #{}?", run.id),
+                        run.name.as_deref().unwrap_or(&run.reference),
+                    )
+                } else {
+                    let Some(job) = self.selected_job() else {
+                        return;
+                    };
+                    (format!("{label} job #{}?", job.id), job.name.as_str())
                 };
-                let action = action_label(*action);
-                let target = format!("{action} job #{}?", job.id);
                 if usize::from(inner.width) < target.len() || inner.height < 2 {
                     notice(frame, inner, "Resize to confirm.", colors.muted());
                     return;
@@ -357,7 +429,7 @@ impl Pipelines {
                 inner.y += 1;
                 inner.height -= 1;
                 frame.render_widget(
-                    Line::raw(safe_text(job.name.as_bytes())).style(colors.base),
+                    Line::raw(safe_text(name.as_bytes())).style(colors.base),
                     row(inner, 0),
                 );
                 if inner.height > 1 {
@@ -428,17 +500,25 @@ fn status_row<'a>(
     colors: Colors,
 ) -> Line<'a> {
     let palette = colors.palette;
-    let (icon, color) = match status {
-        "success" => ("✓ ", palette.green),
-        "failed" => ("× ", palette.red),
-        "running" => ("▶ ", palette.accent),
-        "manual" => ("◇ ", palette.yellow),
-        "pending" | "created" | "preparing" | "scheduled" | "waiting_for_resource" => {
-            ("◷ ", palette.yellow)
-        }
-        "canceled" | "canceling" => ("⊘ ", palette.orange),
-        "skipped" => ("– ", palette.muted),
-        _ => ("? ", palette.foreground),
+    let (icon, label, color) = match status {
+        "success" => ("✓ ", status, palette.green),
+        "failed" | "failure" => ("× ", status, palette.red),
+        "timed_out" => ("× ", "timed out", palette.red),
+        "startup_failure" => ("× ", "start failed", palette.red),
+        "running" | "in_progress" => ("▶ ", "running", palette.accent),
+        "manual" => ("◇ ", status, palette.yellow),
+        "action_required" => ("◇ ", "needs action", palette.yellow),
+        "pending"
+        | "created"
+        | "preparing"
+        | "scheduled"
+        | "waiting_for_resource"
+        | "queued"
+        | "requested"
+        | "waiting" => ("◷ ", status, palette.yellow),
+        "canceled" | "canceling" | "cancelled" => ("⊘ ", status, palette.orange),
+        "skipped" | "neutral" | "stale" | "completed" => ("– ", status, palette.muted),
+        _ => ("? ", status, palette.foreground),
     };
     let status_style = Style::default().fg(color);
     let mut spans = Vec::with_capacity(5 + usize::from(pipeline_id.is_some()));
@@ -448,7 +528,7 @@ fn status_row<'a>(
     }
     spans.extend([
         Span::styled(icon, status_style),
-        Span::styled(safe_text(status.as_bytes()), status_style),
+        Span::styled(safe_text(label.as_bytes()), status_style),
         Span::raw("  "),
         Span::raw(name),
     ]);
@@ -492,6 +572,7 @@ mod tests {
         let mut tab = Pipelines {
             pipelines: vec![Pipeline {
                 id: 42,
+                name: None,
                 reference: "main".into(),
                 status: "failed".into(),
             }],
@@ -502,6 +583,7 @@ mod tests {
                 artifacts: vec![crate::review::pipeline_api::Artifact {
                     filename: "report.zip".into(),
                     kind: "archive",
+                    github_id: None,
                 }],
             }],
             loaded_pipeline: Some(42),
@@ -523,6 +605,98 @@ mod tests {
         let row = text(buffer, 28..90, 1..2);
         let status = row.chars().position(|c| c == 'f').unwrap() as u16;
         assert_eq!(buffer[(28 + status, 1)].fg, Palette::default().red);
+    }
+
+    #[test]
+    fn workflow_run_name_and_status_fit_beside_the_jobs_preview() {
+        let mut tab = Pipelines {
+            kind: Kind::Github,
+            pipelines: vec![Pipeline {
+                id: 12345678901,
+                name: Some("Build and publish".into()),
+                reference: "release".into(),
+                status: "action_required".into(),
+            }],
+            jobs: vec![Job {
+                id: 15,
+                name: "verify".into(),
+                status: "timed_out".into(),
+                artifacts: Vec::new(),
+            }],
+            loaded_pipeline: Some(12345678901),
+            ..Pipelines::default()
+        };
+        let terminal = render(&mut tab, 8);
+        let buffer = terminal.backend().buffer();
+        assert!(text(buffer, 0..28, 0..1).contains("Workflow runs"));
+        let run = text(buffer, 0..28, 1..2);
+        let status = run.chars().position(|c| c == 'n').unwrap() as u16;
+        assert!(run.contains("needs action  Build"));
+        assert_eq!(buffer[(status, 1)].fg, Palette::default().yellow);
+
+        let preview = text(buffer, 28..90, 0..8);
+        assert!(preview.contains("Build and publish"));
+        assert!(preview.contains("Branch: release"));
+        let job = text(buffer, 28..90, 2..3);
+        let status = job.chars().position(|c| c == 't').unwrap() as u16;
+        assert!(job.contains("timed out  verify"));
+        assert_eq!(buffer[(28 + status, 2)].fg, Palette::default().red);
+    }
+
+    #[test]
+    fn workflow_run_artifacts_remain_visible_under_the_jobs() {
+        let mut tab = Pipelines {
+            kind: Kind::Github,
+            pipelines: vec![Pipeline {
+                id: 42,
+                name: Some("Build".into()),
+                reference: "main".into(),
+                status: "success".into(),
+            }],
+            jobs: vec![Job {
+                id: 15,
+                name: "verify".into(),
+                status: "success".into(),
+                artifacts: Vec::new(),
+            }],
+            loaded_pipeline: Some(42),
+            run_artifacts_loaded: true,
+            run_artifacts: vec![crate::review::pipeline_api::Artifact {
+                filename: "test-report".into(),
+                kind: "archive",
+                github_id: Some(17),
+            }],
+            focus: Focus::Jobs,
+            ..Pipelines::default()
+        };
+
+        let terminal = render(&mut tab, 8);
+        let left = text(terminal.backend().buffer(), 0..28, 0..8);
+        assert!(left.find("verify").unwrap() < left.find("Run artifacts").unwrap());
+        assert!(left.contains("test-report"));
+    }
+
+    #[test]
+    fn workflow_cancellation_confirms_the_run_without_a_selected_job() {
+        let mut tab = Pipelines {
+            kind: Kind::Github,
+            pipelines: vec![Pipeline {
+                id: 42,
+                name: Some("Publish release".into()),
+                reference: "main".into(),
+                status: "in_progress".into(),
+            }],
+            modal: Some(Modal::Confirm {
+                action: crate::pipeline::Action::Cancel,
+            }),
+            ..Pipelines::default()
+        };
+
+        let terminal = render(&mut tab, 9);
+        let modal = text(terminal.backend().buffer(), 15..75, 1..8);
+        assert!(modal.contains("Cancel workflow run #42?"));
+        assert!(modal.contains("Publish release"));
+        assert!(tab.confirm_shown);
     }
 
     #[test]

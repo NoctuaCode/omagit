@@ -113,19 +113,29 @@ impl Server {
             .map_err(|_| io::Error::other("Review server returned invalid JSON."))
     }
 
+    pub(super) fn post(&self, endpoint: &str) -> io::Result<()> {
+        response(&self.request(endpoint, "POST", None)?)?;
+        Ok(())
+    }
+
     pub(super) fn pages(&self, endpoint: &str) -> io::Result<Vec<Value>> {
+        self.list_pages(endpoint, None)
+    }
+
+    pub(super) fn wrapped_pages(&self, endpoint: &str, key: &str) -> io::Result<Vec<Value>> {
+        self.list_pages(endpoint, Some(key))
+    }
+
+    fn list_pages(&self, endpoint: &str, key: Option<&str>) -> io::Result<Vec<Value>> {
         let sep = if endpoint.contains('?') { '&' } else { '?' };
         let mut values = Vec::new();
         for page in 1.. {
             let path = format!("{endpoint}{sep}per_page=100&page={page}");
             let bytes = self.request(&path, "GET", None)?;
             let response = response(&bytes)?;
-            let rows: Vec<Value> = serde_json::from_slice(response.body)
-                .map_err(|_| io::Error::other("Expected a JSON list from the review server."))?;
-            values.extend(rows);
-            // Follow the relation, never the URL supplied by the peer. Both provider CLIs can
-            // forward credentials when their automatic pagination uses an absolute Link.
-            if !response.next {
+            values.extend(page_rows(response.body, key)?);
+            // Use the relation, never the URL supplied by the peer.
+            if !response.next(self.forge) {
                 break;
             }
         }
@@ -133,19 +143,29 @@ impl Server {
     }
 
     pub(super) fn trace(&self, endpoint: &str) -> io::Result<String> {
-        let bytes = self.request(endpoint, "GET", None)?;
-        Ok(String::from_utf8_lossy(response(&bytes)?.body).into_owned())
+        if self.forge == Forge::Gitlab {
+            let bytes = self.request(endpoint, "GET", None)?;
+            return Ok(String::from_utf8_lossy(response(&bytes)?.body).into_owned());
+        }
+        let url = self.custom_url(endpoint);
+        let secret = self.request_secret()?;
+        let bytes = match transfer(&url, Some(secret), Stdio::piped(), "30")? {
+            Transfer::Body(bytes) => bytes,
+            Transfer::Redirect(url) => transfer(&url, None, Stdio::piped(), "30")?.into_body(),
+        };
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 
     pub(super) fn artifact(&self, endpoint: &str, file: &mut File) -> io::Result<()> {
         let url = self.custom_url(endpoint);
         let secret = self.request_secret()?;
-        if let Some(redirect) = artifact_transfer(&url, Some(secret), file)? {
+        let output = Stdio::from(file.try_clone()?);
+        if let Transfer::Redirect(redirect) = transfer(&url, Some(secret), output, "300")? {
             file.set_len(0)?;
             file.rewind()?;
-            // GitLab can redirect to a CDN or object storage. Follow only over HTTPS
-            // in a new curl process that never receives the GitLab credential.
-            artifact_transfer(&redirect, None, file)?;
+            // The CDN or object store must never receive the forge credential.
+            transfer(&redirect, None, Stdio::from(file.try_clone()?), "300")?;
         }
         Ok(())
     }
@@ -305,10 +325,24 @@ fn auth_config(secret: &str) -> String {
     )
 }
 
-fn artifact_transfer(url: &str, secret: Option<&str>, file: &File) -> io::Result<Option<String>> {
+enum Transfer {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+impl Transfer {
+    fn into_body(self) -> Vec<u8> {
+        match self {
+            Self::Body(bytes) => bytes,
+            Self::Redirect(_) => unreachable!("credential-free transfers follow redirects"),
+        }
+    }
+}
+
+fn transfer(url: &str, secret: Option<&str>, output: Stdio, timeout: &str) -> io::Result<Transfer> {
     use std::fmt::Write as _;
 
-    let failure = || io::Error::other("Could not download the GitLab artifact using curl.");
+    let failure = || io::Error::other("Could not download from the review server using curl.");
     let mut config = secret.map_or_else(String::new, auth_config);
     // A redirected URL may itself contain a signed credential. Keep it off the command line.
     let _ = writeln!(config, "url = {}", Value::String(url.to_owned()));
@@ -317,16 +351,19 @@ fn artifact_transfer(url: &str, secret: Option<&str>, file: &File) -> io::Result
         .args([
             "--fail",
             "--max-time",
-            "300",
+            timeout,
             "--disallow-username-in-url",
             "--write-out",
             "%{stderr}%{http_code}\n%{redirect_url}",
         ])
-        .stdout(Stdio::from(file.try_clone()?))
+        .stdout(output)
         .stderr(Stdio::piped());
     if secret.is_some() {
         command.arg("--no-location");
     } else {
+        remove(&mut command, GITHUB_PUBLIC_TOKENS);
+        remove(&mut command, GITHUB_ENTERPRISE_TOKENS);
+        remove(&mut command, GITLAB_TOKENS);
         command.args(["--location", "--proto-redir", "=https", "--max-redirs", "5"]);
     }
 
@@ -335,21 +372,21 @@ fn artifact_transfer(url: &str, secret: Option<&str>, file: &File) -> io::Result
     let (status, redirect) = report.split_once('\n').ok_or_else(failure)?;
     let status = status.parse::<u16>().map_err(|_| failure())?;
     match (reply.status.success(), status) {
-        (true, 200) => Ok(None),
+        (true, 200) => Ok(Transfer::Body(reply.stdout)),
         (true, 301 | 302 | 303 | 307 | 308) if secret.is_some() => {
-            Ok(Some(artifact_redirect(redirect)?.to_owned()))
+            Ok(Transfer::Redirect(download_redirect(redirect)?.to_owned()))
         }
         (_, 400..=599) | (true, 100..=399) => Err(http_error(status)),
         _ => Err(failure()),
     }
 }
 
-fn artifact_redirect(url: &str) -> io::Result<&str> {
+fn download_redirect(url: &str) -> io::Result<&str> {
     if url.starts_with("https://") && !url.chars().any(char::is_control) {
         Ok(url)
     } else {
         Err(io::Error::other(
-            "GitLab returned an unsafe artifact redirect.",
+            "Review server returned an unsafe download redirect.",
         ))
     }
 }
@@ -390,9 +427,44 @@ fn http_error(status: u16) -> io::Error {
     )
 }
 
+fn page_rows(body: &[u8], key: Option<&str>) -> io::Result<Vec<Value>> {
+    match key {
+        None => serde_json::from_slice(body)
+            .map_err(|_| io::Error::other("Expected a JSON list from the review server.")),
+        Some(key) => serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|mut page| page.get_mut(key)?.as_array_mut().map(std::mem::take))
+            .ok_or_else(|| {
+                io::Error::other(format!("Expected a {key} list from the review server."))
+            }),
+    }
+}
+
 struct Response<'a> {
     body: &'a [u8],
-    next: bool,
+    headers: std::str::Lines<'a>,
+}
+
+impl Response<'_> {
+    fn next(&self, forge: Forge) -> bool {
+        self.headers
+            .clone()
+            .filter_map(|line| line.split_once(':'))
+            .any(|(key, value)| {
+                (forge == Forge::Gitlab
+                    && key.eq_ignore_ascii_case("x-next-page")
+                    && !value.trim().is_empty())
+                    || (key.eq_ignore_ascii_case("link")
+                        && value.split(',').any(|link| {
+                            link.split_once('>').is_some_and(|(_, parameters)| {
+                                parameters
+                                    .split(';')
+                                    .skip(1)
+                                    .any(|part| matches!(part.trim(), "rel=\"next\"" | "rel=next"))
+                            })
+                        }))
+            })
+    }
 }
 
 fn response(mut raw: &[u8]) -> io::Result<Response<'_>> {
@@ -428,18 +500,10 @@ fn response(mut raw: &[u8]) -> io::Result<Response<'_>> {
         if !(200..300).contains(&status) {
             return Err(http_error(status));
         }
-        let next = lines
-            .filter_map(|line| line.split_once(':'))
-            .any(|(key, value)| {
-                (key.eq_ignore_ascii_case("x-next-page") && !value.trim().is_empty())
-                    || (key.eq_ignore_ascii_case("link")
-                        && value.split(',').any(|link| {
-                            link.split(';')
-                                .skip(1)
-                                .any(|part| matches!(part.trim(), "rel=\"next\"" | "rel=next"))
-                        }))
-            });
-        return Ok(Response { body: raw, next });
+        return Ok(Response {
+            body: raw,
+            headers: lines,
+        });
     }
 }
 
@@ -450,10 +514,28 @@ mod tests {
     #[test]
     fn pagination_never_uses_an_absolute_link_as_a_destination() {
         let reply = response(b"HTTP/2 200 OK\r\nLink: <https://different.example/api?page=2>; rel=\"next\"\r\n\r\n[]").unwrap();
-        assert!(reply.next);
+        assert!(reply.next(Forge::Github));
+        assert!(reply.next(Forge::Gitlab));
         assert_eq!(reply.body, b"[]");
-        let reply = response(b"HTTP/1.1 200 OK\nX-Next-Page: \n\n[]").unwrap();
-        assert!(!reply.next);
+        let reply = response(b"HTTP/1.1 200 OK\nX-Next-Page: 2\n\n[]").unwrap();
+        assert!(reply.next(Forge::Gitlab));
+        assert!(!reply.next(Forge::Github));
+        let reply = response(
+            b"HTTP/2 200 OK\r\nLink: <https://api.github.com/jobs;rel=next>; rel=\"prev\"\r\n\r\n[]",
+        )
+        .unwrap();
+        assert!(!reply.next(Forge::Github));
+    }
+
+    #[test]
+    fn workflow_pages_read_the_requested_wrapper_not_a_bare_array() {
+        for key in ["workflow_runs", "jobs", "artifacts"] {
+            let body = format!(r#"{{"total_count":4,"{key}":[{{"id":17}}]}}"#);
+            let rows = page_rows(body.as_bytes(), Some(key)).unwrap();
+            assert_eq!(rows, [serde_json::json!({"id": 17})]);
+            assert!(page_rows(body.as_bytes(), None).is_err());
+            assert!(page_rows(b"[]", Some(key)).is_err());
+        }
     }
 
     #[test]
@@ -474,16 +556,16 @@ mod tests {
     }
 
     #[test]
-    fn artifact_redirects_reject_non_https_targets_without_exposing_signed_urls() {
+    fn download_redirects_reject_non_https_targets_without_exposing_signed_urls() {
         let target = "https://artifacts.example/build.zip?signature=secret";
-        assert_eq!(artifact_redirect(target).unwrap(), target);
+        assert_eq!(download_redirect(target).unwrap(), target);
         for target in [
             "http://artifacts.example/build.zip?signature=secret",
             "file:///etc/secret",
             "//artifacts.example/build.zip?signature=secret",
             "https://artifacts.example/build.zip?signature=secret\n",
         ] {
-            let error = artifact_redirect(target).unwrap_err();
+            let error = download_redirect(target).unwrap_err();
             assert!(!error.to_string().contains("secret"));
         }
     }
