@@ -383,7 +383,7 @@ fn section_text(patch: &Patch, [removed, added]: &[usize; 2]) -> String {
 }
 
 /// Split by terminal cells without breaking grapheme clusters or trimming indentation.
-fn wrapped(text: &str, width: u16) -> impl Iterator<Item = &str> {
+pub(crate) fn wrapped(text: &str, width: u16) -> impl Iterator<Item = &str> {
     let mut glyphs = text.grapheme_indices(true).peekable();
     let mut start = Some(0);
     let width = usize::from(width.max(1));
@@ -448,6 +448,49 @@ mod tests {
             if !stacked {
                 assert!(row.starts_with("           │"), "{row:?}");
             }
+        }
+    }
+}
+
+pub(crate) struct ReviewPatch {
+    rows: Vec<Row>,
+}
+
+pub(crate) enum ReviewRow<'a> {
+    Header(Cow<'a, str>),
+    Pair([Option<ReviewLine<'a>>; 2]),
+}
+
+pub(crate) struct ReviewLine<'a> {
+    pub text: Cow<'a, str>,
+    pub number: usize,
+    pub sign: u8,
+}
+
+impl ReviewPatch {
+    pub(crate) fn parse(patch: &str) -> Self {
+        let mut rows = Vec::new();
+        parse_patch(patch.as_bytes(), 0, &mut rows, &mut Vec::new(), &mut 1);
+        Self { rows }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn row<'a>(&self, index: usize, patch: &'a str) -> ReviewRow<'a> {
+        match &self.rows[index].content {
+            Content::Header(range, _) => {
+                ReviewRow::Header(safe_text(&patch.as_bytes()[range.clone()]))
+            }
+            Content::Pair(pair) => ReviewRow::Pair(pair.each_ref().map(|line| {
+                line.as_ref().map(|line| ReviewLine {
+                    text: safe_text(&patch.as_bytes()[line.text.clone()]),
+                    number: line.number,
+                    sign: line.sign,
+                })
+            })),
+            Content::File | Content::Section(_) => unreachable!("not emitted by parse_patch"),
         }
     }
 }
@@ -629,7 +672,7 @@ fn hunk_ranges(line: &[u8]) -> Option<[(usize, usize); 2]> {
     (parts.next()? == b"@@").then_some([old, new])
 }
 
-fn safe_text(bytes: &[u8]) -> Cow<'_, str> {
+pub(crate) fn safe_text(bytes: &[u8]) -> Cow<'_, str> {
     fn control(c: char) -> bool {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

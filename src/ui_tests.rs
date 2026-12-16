@@ -186,6 +186,25 @@ fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
 }
 
 #[test]
+fn pipeline_tab_can_open_and_return_to_other_tabs_without_a_workspace() {
+    let fixture = Fixture::new();
+    let mut app = App::new(&fixture.root.join("missing"));
+    key(&mut app, KeyCode::Char('4'));
+    assert!(screen(&mut app).contains("Open a GitLab repository"));
+    key(&mut app, KeyCode::Char('?'));
+    app.paste("job artifact");
+    assert!(screen(&mut app).contains("download the selected job"));
+    key(&mut app, KeyCode::Esc);
+
+    key(&mut app, KeyCode::Char('2'));
+    assert!(app.history.is_some());
+    key(&mut app, KeyCode::Char('4'));
+    assert!(screen(&mut app).contains("Open a GitLab repository"));
+    key(&mut app, KeyCode::Char('1'));
+    assert!(!screen(&mut app).contains("Open a GitLab repository"));
+}
+
+#[test]
 fn changes_puts_the_checkout_at_the_top_without_a_host_or_local_row() {
     let fixture = Fixture::new();
     fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);

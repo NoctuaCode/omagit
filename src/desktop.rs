@@ -147,7 +147,7 @@ fn home_config() -> Option<PathBuf> {
         .map(|home| home.join(".config"))
 }
 
-fn glab_config() -> Option<PathBuf> {
+pub(crate) fn glab_config() -> Option<PathBuf> {
     if let Some(base) = directory("GLAB_CONFIG_DIR") {
         return Some(base.join("config.yml"));
     }

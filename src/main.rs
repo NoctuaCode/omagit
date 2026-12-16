@@ -1,6 +1,8 @@
 mod config;
 mod desktop;
+mod pipeline;
 mod preview;
+mod review;
 mod ui;
 mod workspace;
 

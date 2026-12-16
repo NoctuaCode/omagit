@@ -23,7 +23,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     config::Settings,
     desktop::{self, Palette, Theme},
+    pipeline::{self, Pipelines},
     preview::Preview,
+    review::{self, Reviews},
     workspace::{
         self, Action, Branch, BranchSyncTarget, Change, CherryPick, CommitAction, CommitHead,
         Layer, Replay, ReplayState, Status, SyncAction, Workspace, path_label,
@@ -313,11 +315,20 @@ impl KeybindSearch {
             .filter(|prefix| prefix.eq_ignore_ascii_case(&self.prefix))
             .map_or(query, |_| query[self.prefix.len()..].trim_start());
         self.matches.clear();
-        for (index, &(key, label)) in DIRECT_BINDINGS.iter().chain(PREFIX_BINDINGS).enumerate() {
-            let key_query = if index < DIRECT_BINDINGS.len() {
-                query
-            } else {
+        for (index, &(key, label)) in DIRECT_BINDINGS
+            .iter()
+            .chain(PREFIX_BINDINGS)
+            .chain(review::BINDINGS)
+            .chain(pipeline::BINDINGS)
+            .enumerate()
+        {
+            let key_query = if (DIRECT_BINDINGS.len()
+                ..DIRECT_BINDINGS.len() + PREFIX_BINDINGS.len())
+                .contains(&index)
+            {
                 suffix
+            } else {
+                query
             };
             if let Some(score) = [rank(key, key_query), rank(label, query)]
                 .into_iter()
@@ -882,6 +893,10 @@ struct App {
     marks: BTreeSet<Node>,
     preview: Option<(Node, Preview)>,
     history: Option<History>,
+    reviews: Reviews,
+    in_reviews: bool,
+    pipelines: Pipelines,
+    in_pipelines: bool,
     picks: Picks,
     preview_scroll: usize,
     preview_height: usize,
@@ -911,14 +926,17 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
     loop {
         dirty |= app.finish_sync();
         // Load the hovered preview only once queued keys are handled, so held j/k stays responsive.
-        if dirty && !event::poll(Duration::ZERO)? {
+        let queued_keys = event::poll(Duration::ZERO)?;
+        dirty |= app.reviews.tick(app.in_reviews && !queued_keys);
+        dirty |= app.pipelines.tick(app.in_pipelines && !queued_keys);
+        if dirty && !queued_keys {
             app.sync_preview();
             terminal.draw(|frame| app.draw(frame))?;
             dirty = false;
         }
         let period = Duration::from_millis(750);
         let wait = period.saturating_sub(last_theme.elapsed());
-        let wait = if app.sync.is_some() {
+        let wait = if app.sync.is_some() || app.reviews.busy() || app.pipelines.busy() {
             wait.min(Duration::from_millis(50))
         } else {
             wait
@@ -969,6 +987,10 @@ impl App {
             marks: BTreeSet::new(),
             preview: None,
             history: None,
+            reviews: Reviews::default(),
+            in_reviews: false,
+            pipelines: Pipelines::default(),
+            in_pipelines: false,
             picks: Picks::default(),
             preview_scroll: 0,
             preview_height: 1,
@@ -1118,6 +1140,9 @@ impl App {
 
     /// Loads the focused branch or diff once queued input has been handled.
     fn sync_preview(&mut self) {
+        if self.in_reviews || self.in_pipelines {
+            return;
+        }
         if let Some(history) = &mut self.history {
             if history.loaded != Some(history.cursor) {
                 history.loaded = Some(history.cursor);
@@ -1310,6 +1335,14 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.in_pipelines && self.dialog.is_none() {
+            self.pipelines.paste(text);
+            return;
+        }
+        if self.in_reviews && self.dialog.is_none() {
+            self.reviews.paste(text);
+            return;
+        }
         match &mut self.dialog {
             Some(
                 Dialog::Commit(_, message)
@@ -1995,7 +2028,15 @@ impl App {
                 }
                 return false;
             }
-            return self.sync.is_none();
+            return self.sync.is_none() && !self.reviews.applying() && !self.pipelines.applying();
+        }
+        if self.in_pipelines && self.dialog.is_none() && self.pipelines.modal() {
+            self.pipelines.key(key);
+            return false;
+        }
+        if self.in_reviews && self.dialog.is_none() && self.reviews.modal() {
+            self.reviews.key(key, self.sync.is_some());
+            return false;
         }
         if key.modifiers == KeyModifiers::CONTROL
             && key.code == KeyCode::Char(self.settings.prefix)
@@ -2008,6 +2049,32 @@ impl App {
         }
         if let Some(dialog) = self.dialog.take() {
             self.dialog = self.dialog_key(dialog, key);
+            return false;
+        }
+        if key.code == KeyCode::Char('q') && key.modifiers.is_empty() && self.pipelines.applying() {
+            return false;
+        }
+        if self.in_reviews
+            && !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('1' | '2' | '4')))
+        {
+            if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+                return self.sync.is_none() && !self.reviews.applying();
+            }
+            self.reviews.key(key, self.sync.is_some());
+            return false;
+        }
+        if self.in_pipelines
+            && !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('1' | '2' | '3')))
+        {
+            match key.code {
+                KeyCode::Char('q') if key.modifiers.is_empty() => {
+                    return self.sync.is_none() && !self.reviews.applying();
+                }
+                KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                }
+                _ => self.pipelines.key(key),
+            }
             return false;
         }
         if key.modifiers == KeyModifiers::CONTROL
@@ -2038,14 +2105,42 @@ impl App {
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('1') => {
+                    self.in_reviews = false;
+                    self.in_pipelines = false;
                     self.history = None;
                     return false;
                 }
                 KeyCode::Char('2') => {
+                    self.in_reviews = false;
+                    self.in_pipelines = false;
                     if self.history.is_none() {
                         self.history = Some(History::default());
                         self.refresh_history();
                     }
+                    return false;
+                }
+                KeyCode::Char('3') => {
+                    self.history = None;
+                    self.in_pipelines = false;
+                    self.in_reviews = true;
+                    self.message.clear();
+                    self.reviews.open(
+                        self.workspace
+                            .as_ref()
+                            .map(|workspace| workspace.root.as_path()),
+                    );
+                    return false;
+                }
+                KeyCode::Char('4') => {
+                    self.history = None;
+                    self.in_reviews = false;
+                    self.in_pipelines = true;
+                    self.message.clear();
+                    self.pipelines.open(
+                        self.workspace
+                            .as_ref()
+                            .map(|workspace| workspace.root.as_path()),
+                    );
                     return false;
                 }
                 _ => (),
@@ -2267,7 +2362,7 @@ impl App {
                     "Terminal transparency off".into()
                 };
             }
-            KeyCode::Char('y') if self.history.is_none() => {
+            KeyCode::Char('y') if self.history.is_none() && !self.in_reviews && !self.in_pipelines => {
                 if let (Some(row), Some(workspace)) = (self.rows.get(self.cursor), &self.workspace)
                 {
                     let path = match &row.node {
@@ -2282,7 +2377,13 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.message.clear();
-                self.refresh();
+                if self.in_reviews {
+                    self.reviews.refresh();
+                } else if self.in_pipelines {
+                    self.pipelines.key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+                } else {
+                    self.refresh();
+                }
             }
             KeyCode::Char('p')
                 if self.sync.is_none()
@@ -2545,14 +2646,22 @@ impl App {
             .fg(palette.foreground)
             .bg(palette.surface(self.settings.transparent));
         let border = base.fg(palette.muted);
-        let tabs = [(" 1 Changes ", false), (" 2 Branches ", true)];
+        let tabs = [
+            (
+                " 1 Changes ",
+                !self.in_reviews && !self.in_pipelines && self.history.is_none(),
+            ),
+            (" 2 Branches ", self.history.is_some()),
+            (" 3 Reviews ", self.in_reviews),
+            (" 4 Pipelines ", self.in_pipelines),
+        ];
         let outer = Block::bordered()
             .style(base)
             .border_style(border)
             .title(Line::from(
                 std::iter::once(Span::styled(" Sindri ", base.fg(palette.accent)))
-                    .chain(tabs.into_iter().map(|(label, history)| {
-                        let style = if history == self.history.is_some() {
+                    .chain(tabs.into_iter().map(|(label, selected)| {
+                        let style = if selected {
                             base.fg(palette.background).bg(palette.accent)
                         } else {
                             border
@@ -2583,7 +2692,13 @@ impl App {
             .min(body.width);
         let left = Rect::new(body.x, body.y, left_width, body.height);
         let right = Rect::new(left.right(), body.y, body.width - left_width, body.height);
-        if self.history.is_some() {
+        if self.in_pipelines {
+            self.pipelines
+                .draw(frame, left, right, self.settings, palette);
+        } else if self.in_reviews {
+            self.reviews
+                .draw(frame, left, right, self.settings, palette);
+        } else if self.history.is_some() {
             self.draw_history(frame, left, right, palette);
         } else {
             self.draw_changes(frame, left, right, palette, base);
@@ -2920,6 +3035,12 @@ impl App {
     }
 
     fn bindings(&self, width: u16, palette: Palette) -> Line<'static> {
+        if self.in_pipelines {
+            return self.pipelines.bindings(width, palette);
+        }
+        if self.in_reviews {
+            return self.reviews.bindings(width, self.settings.prefix);
+        }
         let active = Style::default().fg(palette.foreground);
         let muted = Style::default().fg(palette.muted);
         let width = usize::from(width);
@@ -3282,9 +3403,18 @@ impl App {
                 {
                     let text = if let Some(&(key, label)) = DIRECT_BINDINGS.get(index) {
                         format!(" {key}  ·  {label}")
-                    } else {
-                        let (key, label) = PREFIX_BINDINGS[index - DIRECT_BINDINGS.len()];
+                    } else if let Some(&(key, label)) =
+                        PREFIX_BINDINGS.get(index - DIRECT_BINDINGS.len())
+                    {
                         format!(" {} {key}  ·  {label}", search.prefix)
+                    } else {
+                        let (key, label) = review::BINDINGS
+                            .iter()
+                            .chain(pipeline::BINDINGS)
+                            .nth(index - DIRECT_BINDINGS.len() - PREFIX_BINDINGS.len())
+                            .copied()
+                            .expect("search binding index");
+                        format!(" {key}  ·  {label}")
                     };
                     let style = if start + offset == search.cursor {
                         base.fg(palette.background).bg(palette.accent)
