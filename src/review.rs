@@ -1,8 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, sync_channel},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -32,7 +35,7 @@ pub(crate) const BINDINGS: &[(&str, &str)] = &[
     ("o / x / g", "Reviews: show open / closed / merged requests"),
     (
         "Tab / ↑↓ / j/k",
-        "Reviews: cycle focus between servers, results, and preview; move selection",
+        "Reviews: cycle focus between servers, results, preview, and drafts/pending; move selection",
     ),
     ("← / →", "Reviews: choose the old or new diff line"),
     (
@@ -53,10 +56,15 @@ pub(crate) const BINDINGS: &[(&str, &str)] = &[
         "P / C",
         "Reviews: queue publishing / discarding drafts for this request",
     ),
-    ("Delete", "Reviews: queue discarding the selected draft"),
+    ("p", "Reviews: focus the Drafts / Pending block"),
     (
-        "p",
-        "Reviews: open pending actions; Enter reviews one action, then Enter confirms it",
+        "Enter",
+        "Drafts / Pending: edit the selected draft or review a pending action before confirming",
+    ),
+    ("P", "Drafts / Pending: queue publishing the selected draft"),
+    (
+        "Delete",
+        "Drafts / Pending: queue discarding the selected draft or remove a pending action",
     ),
     ("R", "Reviews: refresh from the provider"),
 ];
@@ -85,7 +93,8 @@ pub(crate) struct Reviews {
     applying: bool,
     modal: Option<Modal>,
     queue: Vec<Pending>,
-    queue_cursor: usize,
+    action_cursor: usize,
+    action_top: usize,
     drafts: Vec<LocalDraft>,
     next_draft: u64,
     fold_all: bool,
@@ -104,6 +113,7 @@ enum Focus {
     #[default]
     List,
     Preview,
+    Actions,
 }
 
 struct ServerList {
@@ -116,12 +126,86 @@ struct ServerList {
 struct Catalog {
     server: Server,
     repositories: Vec<Repository>,
+    by_path: HashMap<String, usize>,
     cursor: usize,
     top: usize,
+    needed: bool,
+    updates: Option<Receiver<CatalogUpdate>>,
+    error: Option<String>,
+}
+
+enum CatalogUpdate {
+    Page(Vec<Repository>),
+    Done(io::Result<()>),
+}
+
+impl Catalog {
+    fn new(server: Server) -> Self {
+        Self {
+            server,
+            repositories: Vec::new(),
+            by_path: HashMap::new(),
+            cursor: 0,
+            top: 0,
+            needed: true,
+            updates: None,
+            error: None,
+        }
+    }
+
+    fn tick(&mut self, start: bool, filter: Filter) -> bool {
+        let mut changed = false;
+        if let Some(updates) = &self.updates {
+            loop {
+                let result = match updates.try_recv() {
+                    Ok(CatalogUpdate::Page(page)) => {
+                        for repository in page {
+                            if let Some(&index) = self.by_path.get(&repository.path) {
+                                let existing = &mut self.repositories[index];
+                                if existing.count.is_none() && repository.count.is_some() {
+                                    existing.count = repository.count;
+                                    changed = true;
+                                }
+                            } else {
+                                self.by_path
+                                    .insert(repository.path.clone(), self.repositories.len());
+                                self.repositories.push(repository);
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(CatalogUpdate::Done(result)) => result,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        Err(io::Error::other("Catalog task stopped unexpectedly."))
+                    }
+                };
+                self.updates = None;
+                self.error = result
+                    .err()
+                    .map(|error| format!("Could not finish loading repositories: {error}"));
+                changed = true;
+                break;
+            }
+        }
+        if start && self.needed {
+            self.needed = false;
+            let server = self.server.clone();
+            let (send, receive) = sync_channel(1);
+            self.updates = Some(receive);
+            thread::spawn(move || {
+                let result =
+                    server.catalog(filter, |page| send.send(CatalogUpdate::Page(page)).is_ok());
+                let _ = send.send(CatalogUpdate::Done(result));
+            });
+            changed = true;
+        }
+        changed
+    }
 }
 
 enum JobResult {
-    Catalog(u64, io::Result<Vec<Repository>>),
     List(u64, io::Result<Vec<Summary>>),
     Detail(u64, u64, io::Result<(Account, Details)>),
     Apply {
@@ -210,7 +294,6 @@ enum Modal {
         kind: InputKind,
         text: String,
     },
-    Queue,
     Confirm {
         scroll: usize,
         shown: bool,
@@ -221,6 +304,7 @@ enum InputKind {
     Assign,
     Description,
     Comment(Option<Anchor>),
+    EditDraft(u64),
 }
 
 impl InputKind {
@@ -230,6 +314,7 @@ impl InputKind {
             Self::Description => "Description",
             Self::Comment(None) => "Global comment",
             Self::Comment(Some(_)) => "Inline comment",
+            Self::EditDraft(_) => "Edit draft",
         }
     }
 }
@@ -257,6 +342,7 @@ impl Reviews {
         if self.catalog.is_none() {
             self.current_scope();
         } else {
+            self.reset_catalog();
             self.reload();
         }
     }
@@ -297,27 +383,24 @@ impl Reviews {
                 self.focus = Focus::List;
                 return;
             }
-            self.catalog = Some(Catalog {
-                server: server.clone(),
-                repositories: Vec::new(),
-                cursor: 0,
-                top: 0,
-            });
+            self.catalog = Some(Catalog::new(server.clone()));
             self.set_project(None);
         }
     }
 
     fn cycle_focus(&mut self, backwards: bool) {
         self.focus = match (self.focus, backwards, self.detail.is_some()) {
-            (Focus::Servers, true, true) | (Focus::List, false, true) => Focus::Preview,
-            (Focus::Servers, _, _) | (Focus::Preview, true, _) => Focus::List,
+            (Focus::Servers, true, _) | (Focus::Preview, false, _) => Focus::Actions,
+            (Focus::List, false, true) | (Focus::Actions, true, true) => Focus::Preview,
+            (Focus::List, false, false) => Focus::Actions,
+            (Focus::Servers, false, _) | (Focus::Preview | Focus::Actions, true, _) => Focus::List,
             _ => Focus::Servers,
         };
     }
 
     pub(crate) fn reload(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.list_needed = self.project.is_some() || self.catalog.is_some();
+        self.list_needed = self.project.is_some();
         self.detail_needed = false;
         self.detail = None;
         self.account = None;
@@ -358,10 +441,13 @@ impl Reviews {
         }
     }
 
-    fn enter_catalog_repository(&mut self) {
-        if self.list_needed || self.busy() {
-            return;
+    fn reset_catalog(&mut self) {
+        if let Some(catalog) = &mut self.catalog {
+            *catalog = Catalog::new(catalog.server.clone());
         }
+    }
+
+    fn enter_catalog_repository(&mut self) {
         if let Some(catalog) = &self.catalog
             && let Some(repo) = catalog.repositories.get(catalog.cursor)
         {
@@ -372,6 +458,10 @@ impl Reviews {
 
     pub(crate) fn busy(&self) -> bool {
         self.job.is_some()
+            || self
+                .catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.updates.is_some())
     }
     pub(crate) fn applying(&self) -> bool {
         self.applying
@@ -381,35 +471,14 @@ impl Reviews {
     }
 
     pub(crate) fn tick(&mut self, active: bool) -> bool {
-        let mut changed = false;
+        let mut changed = self
+            .catalog
+            .as_mut()
+            .is_some_and(|catalog| catalog.tick(active && self.project.is_none(), self.filter));
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let result = self.job.take().unwrap().join();
             changed = true;
             match result {
-                Ok(JobResult::Catalog(generation, result)) if generation == self.generation => {
-                    if let Some(catalog) = &mut self.catalog {
-                        match result {
-                            Ok(repositories) => {
-                                let previous = catalog
-                                    .repositories
-                                    .get(catalog.cursor)
-                                    .map(|repo| &repo.path);
-                                catalog.cursor = previous
-                                    .and_then(|path| {
-                                        repositories.iter().position(|repo| &repo.path == path)
-                                    })
-                                    .unwrap_or(0);
-                                catalog.repositories = repositories;
-                            }
-                            Err(error) => {
-                                catalog.repositories.clear();
-                                catalog.cursor = 0;
-                                self.load_error =
-                                    Some(format!("Could not list repositories: {error}"));
-                            }
-                        }
-                    }
-                }
                 Ok(JobResult::List(generation, result)) if generation == self.generation => {
                     match result {
                         Ok(requests) => {
@@ -463,7 +532,8 @@ impl Reviews {
                     match result {
                         Ok(message) => {
                             self.remove_pending();
-                            self.modal = (!self.queue.is_empty()).then_some(Modal::Queue);
+                            self.modal = None;
+                            self.reset_catalog();
                             self.reload();
                             self.status = message;
                         }
@@ -496,12 +566,6 @@ impl Reviews {
                         generation,
                         project.pinned().and_then(|project| project.list(filter)),
                     )
-                }));
-                changed = true;
-            } else if let Some(catalog) = &self.catalog {
-                let server = catalog.server.clone();
-                self.job = Some(thread::spawn(move || {
-                    JobResult::Catalog(generation, server.catalog(filter))
                 }));
                 changed = true;
             }
@@ -564,6 +628,7 @@ impl Reviews {
             _ if key.kind != KeyEventKind::Press => (),
             KeyCode::Tab | KeyCode::BackTab => self.cycle_focus(key.code == KeyCode::BackTab),
             KeyCode::Enter if self.focus == Focus::Servers => self.select_server(),
+            KeyCode::Enter if self.focus == Focus::Actions => self.manage_action(key.code),
             KeyCode::Enter if self.project.is_none() => self.enter_catalog_repository(),
             KeyCode::Enter if self.focus == Focus::List && self.detail.is_some() => {
                 self.focus = Focus::Preview
@@ -580,9 +645,12 @@ impl Reviews {
             KeyCode::Char('g') => self.switch_filter(Filter::Merged),
             KeyCode::Char('R') => self.refresh(),
             KeyCode::Char('s') => self.focus = Focus::Servers,
-            KeyCode::Char('p') => self.modal = Some(Modal::Queue),
+            KeyCode::Char('p') => self.focus = Focus::Actions,
+            KeyCode::Delete | KeyCode::Char('P' | 'C') if self.focus == Focus::Actions => {
+                self.manage_action(key.code)
+            }
             KeyCode::Delete if self.focus == Focus::Preview => self.action('\x7f'),
-            KeyCode::Char('f') => {
+            KeyCode::Char('f') if matches!(self.focus, Focus::List | Focus::Preview) => {
                 let key = self
                     .thread()
                     .map(|thread| FoldKey::Thread(thread.id.clone()))
@@ -604,14 +672,16 @@ impl Reviews {
                     self.status = "Select a comment in the preview first.".into();
                 }
             }
-            KeyCode::Char('F') => {
+            KeyCode::Char('F') if matches!(self.focus, Focus::List | Focus::Preview) => {
                 self.fold_all = !self.fold_all || !self.fold_exceptions.is_empty();
                 self.fold_exceptions.clear();
                 if let Some(detail) = &mut self.detail {
                     detail.invalidate();
                 }
             }
-            KeyCode::Char(ch) if self.focus != Focus::Servers => self.action(ch),
+            KeyCode::Char(ch) if matches!(self.focus, Focus::List | Focus::Preview) => {
+                self.action(ch)
+            }
             _ => (),
         }
     }
@@ -621,11 +691,7 @@ impl Reviews {
             return;
         }
         self.filter = filter;
-        if let Some(catalog) = &mut self.catalog {
-            catalog.repositories.clear();
-            catalog.cursor = 0;
-            catalog.top = 0;
-        }
+        self.reset_catalog();
         self.requests.clear();
         self.selected = 0;
         self.list_top = 0;
@@ -646,6 +712,13 @@ impl Reviews {
                     list.entries.len() + 1,
                 );
             }
+        } else if self.focus == Focus::Actions {
+            self.action_cursor = step(
+                self.action_cursor,
+                down,
+                if page { 8 } else { 1 },
+                self.queue.len() + self.drafts.len(),
+            );
         } else if self.project.is_none()
             && let Some(catalog) = &mut self.catalog
         {
@@ -756,15 +829,7 @@ impl Reviews {
                 }
             },
             'P' | 'C' | '\x7f' => {
-                // Don't let two pending operations act on the same snapshot of drafts.
-                if self.queue.iter().any(|entry| {
-                    entry.target.matches(project, account, request)
-                        && matches!(entry.kind, PendingKind::Publish(_) | PendingKind::Cancel(_))
-                }) {
-                    self.status = "Review or remove the existing draft action first (p).".into();
-                    return;
-                }
-                let ids: Vec<_> = if ch == '\x7f' {
+                let ids = if ch == '\x7f' {
                     detail.draft().into_iter().collect()
                 } else {
                     self.drafts
@@ -773,14 +838,8 @@ impl Reviews {
                         .map(|draft| draft.id)
                         .collect()
                 };
-                if ids.is_empty() {
-                    self.status = "No comment drafts for this request.".into();
-                    None
-                } else if ch == 'P' {
-                    Some(PendingKind::Publish(ids))
-                } else {
-                    Some(PendingKind::Cancel(ids))
-                }
+                self.queue_drafts(target, ids, ch == 'P');
+                return;
             }
             'a' | 'm' | 'd' | 'X' | 'A' => {
                 self.status = "This action requires an open request.".into();
@@ -793,21 +852,89 @@ impl Reviews {
         }
     }
 
+    fn queue_drafts(&mut self, target: ReviewTarget, ids: Vec<u64>, publish: bool) -> bool {
+        if ids.is_empty() {
+            self.status = "No comment drafts for this request.".into();
+            return false;
+        }
+        // Keep each local draft in at most one pending operation.
+        if ids.iter().any(|id| self.draft_is_queued(*id)) {
+            self.status = "Review or remove the existing draft action first (p).".into();
+            return false;
+        }
+        let kind = if publish {
+            PendingKind::Publish(ids)
+        } else {
+            PendingKind::Cancel(ids)
+        };
+        self.enqueue(target, kind);
+        true
+    }
+
+    fn draft_is_queued(&self, id: u64) -> bool {
+        self.queue.iter().any(|entry| {
+            matches!(&entry.kind, PendingKind::Publish(ids) | PendingKind::Cancel(ids)
+                if ids.contains(&id))
+        })
+    }
+
+    fn manage_action(&mut self, key: KeyCode) {
+        if self.action_cursor < self.queue.len() {
+            match key {
+                KeyCode::Enter => {
+                    self.modal = Some(Modal::Confirm {
+                        scroll: 0,
+                        shown: false,
+                    });
+                }
+                KeyCode::Delete => {
+                    self.remove_pending();
+                    self.status = "Removed pending action.".into();
+                }
+                _ => (),
+            }
+            return;
+        }
+        let Some(draft) = self.drafts.get(self.action_cursor - self.queue.len()) else {
+            return;
+        };
+        match key {
+            KeyCode::Enter => {
+                if self.draft_is_queued(draft.id) {
+                    self.status = "Remove the pending action before editing this draft.".into();
+                } else {
+                    self.modal = Some(Modal::Input {
+                        target: draft.target.clone(),
+                        kind: InputKind::EditDraft(draft.id),
+                        text: draft.comment.body.clone(),
+                    });
+                }
+            }
+            KeyCode::Delete | KeyCode::Char('C' | 'P') => {
+                let index = self.queue.len();
+                if self.queue_drafts(draft.target.clone(), vec![draft.id], key == KeyCode::Char('P'))
+                {
+                    self.action_cursor = index;
+                }
+            }
+            _ => (),
+        }
+    }
+
     fn enqueue(&mut self, target: ReviewTarget, kind: PendingKind) {
-        self.status = format!("{} queued · p Pending", kind.label());
+        self.status = format!("{} queued · p Drafts / Pending", kind.label());
         self.queue.push(Pending { target, kind });
     }
 
     fn remove_pending(&mut self) {
-        self.queue.remove(self.queue_cursor);
-        self.queue_cursor = self.queue_cursor.min(self.queue.len().saturating_sub(1));
+        self.queue.remove(self.action_cursor);
+        self.action_cursor = self
+            .action_cursor
+            .min((self.queue.len() + self.drafts.len()).saturating_sub(1));
     }
 
     fn modal_key(&mut self, mut modal: Modal, key: KeyEvent, workspace_sync: bool) {
         if key.code == KeyCode::Esc {
-            if matches!(modal, Modal::Confirm { .. }) {
-                self.modal = Some(Modal::Queue);
-            }
             return;
         }
         match &mut modal {
@@ -846,9 +973,15 @@ impl Reviews {
                             if let Some(detail) = &mut self.detail {
                                 detail.invalidate();
                             }
-                            self.status =
-                                "Comment drafted locally · P Queue publication · C Queue discard"
-                                    .into();
+                            self.status = "Comment drafted locally · p Drafts / Pending".into();
+                        }
+                        InputKind::EditDraft(id) if !text.trim().is_empty() => {
+                            let draft = self.drafts.iter_mut().find(|draft| draft.id == *id).unwrap();
+                            draft.comment.body = std::mem::take(text);
+                            if let Some(detail) = &mut self.detail {
+                                detail.invalidate();
+                            }
+                            self.status = "Draft updated.".into();
                         }
                         _ => {
                             self.modal = Some(modal);
@@ -874,25 +1007,6 @@ impl Reviews {
                 }
                 _ => (),
             },
-            Modal::Queue => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.queue_cursor = step(self.queue_cursor, true, 1, self.queue.len())
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.queue_cursor = self.queue_cursor.saturating_sub(1)
-                }
-                KeyCode::Enter if key.kind == KeyEventKind::Press && !self.queue.is_empty() => {
-                    modal = Modal::Confirm {
-                        scroll: 0,
-                        shown: false,
-                    }
-                }
-                KeyCode::Delete if key.kind == KeyEventKind::Press && !self.queue.is_empty() => {
-                    self.remove_pending();
-                    self.status = "Removed pending action.".into();
-                }
-                _ => (),
-            },
             Modal::Confirm { scroll, shown } => match key.code {
                 KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
@@ -908,11 +1022,11 @@ impl Reviews {
     }
 
     fn apply_selected(&mut self, workspace_sync: bool) {
-        if self.busy() {
+        if self.job.is_some() {
             self.status = "Wait for the current review load to finish, then confirm again.".into();
             return;
         }
-        let Some(entry) = self.queue.get(self.queue_cursor) else {
+        let Some(entry) = self.queue.get(self.action_cursor) else {
             return;
         };
         if workspace_sync && matches!(entry.kind, PendingKind::Worktree(_)) {

@@ -272,7 +272,7 @@ const DIRECT_BINDINGS: &[(&str, &str)] = &[
     ("h / ← / Esc / Tab", "Return from the diff to the tree"),
     ("Ctrl+D / Ctrl+U", "Scroll the diff by half a page"),
     ("PgDn / PgUp", "Scroll the diff by a page"),
-    ("q / Ctrl+C", "Quit Sindri"),
+    ("q / Ctrl+C", "Quit Omagit"),
     ("Enter", "Confirm or select in a dialog"),
     ("Alt+Enter", "Insert a line in the commit message"),
     ("↑↓ / Ctrl+N/P", "Move in the branch picker"),
@@ -914,7 +914,7 @@ struct App {
 
 pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Result<()> {
     let mut app = App::new(directory);
-    let config_path = desktop::config_home().map(|base| base.join("sindri/config.toml"));
+    let config_path = desktop::config_home().map(|base| base.join("omagit/config.toml"));
     if let Some(path) = &config_path {
         match Settings::load(path) {
             Ok(settings) => app.settings = settings,
@@ -2659,7 +2659,7 @@ impl App {
             .style(base)
             .border_style(border)
             .title(Line::from(
-                std::iter::once(Span::styled(" Sindri ", base.fg(palette.accent)))
+                std::iter::once(Span::styled(" Omagit ", base.fg(palette.accent)))
                     .chain(tabs.into_iter().map(|(label, selected)| {
                         let style = if selected {
                             base.fg(palette.background).bg(palette.accent)

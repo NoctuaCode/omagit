@@ -481,6 +481,14 @@ fn github_request(value: &Value) -> io::Result<Request> {
         identity: text(value, "node_id"),
         title: text(value, "title"),
         author: text(&value["user"], "login"),
+        created_at: text(value, "created_at"),
+        updated_at: text(value, "updated_at"),
+        status: match value["state"].as_str() {
+            Some("open") => RequestStatus::Open,
+            Some("closed") if value["merged_at"].is_string() => RequestStatus::Merged,
+            Some("closed") => RequestStatus::Closed,
+            _ => RequestStatus::Unknown,
+        },
         source: text(&value["head"], "ref"),
         target: text(&value["base"], "ref"),
         draft: value["draft"].as_bool() == Some(true),
@@ -753,6 +761,20 @@ fn github_comment_position(anchor: &Anchor) -> (&'static str, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_request_distinguishes_merged_from_closed() {
+        let mut value = json!({
+            "number": 7, "state": "closed", "merged_at": "2026-10-02T08:40:00Z",
+            "created_at": "2026-10-01T07:30:00Z", "updated_at": "2026-10-02T09:00:00Z"
+        });
+        let request = github_request(&value).unwrap();
+        assert_eq!(request.status, RequestStatus::Merged);
+        assert_eq!(request.created_at, "2026-10-01T07:30:00Z");
+        assert_eq!(request.updated_at, "2026-10-02T09:00:00Z");
+        value["merged_at"] = Value::Null;
+        assert_eq!(github_request(&value).unwrap().status, RequestStatus::Closed);
+    }
 
     #[test]
     fn github_keeps_renamed_context_coordinates_and_does_not_reattach_outdated_threads() {

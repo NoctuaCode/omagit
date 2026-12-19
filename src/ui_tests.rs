@@ -301,9 +301,9 @@ fn sync_bindings_refresh_branch_status_and_only_push_after_confirmation() {
             &peer,
             &[
                 "-c",
-                "user.name=Sindri Regression",
+                "user.name=Omagit Regression",
                 "-c",
-                "user.email=sindri@example.invalid",
+                "user.email=omagit@example.invalid",
                 "commit",
                 "--no-gpg-sign",
                 "--allow-empty",
@@ -478,7 +478,7 @@ fn commit_menu_requires_staging_unless_empty_is_selected_and_can_sign_off() {
     assert!(
         fixture
             .git(&["log", "-1", "--format=%B"])
-            .contains("Signed-off-by: Sindri Regression <sindri@example.invalid>")
+            .contains("Signed-off-by: Omagit Regression <omagit@example.invalid>")
     );
     assert_eq!(fixture.git(&["show", "HEAD:base"]), "updated\n");
 }
@@ -543,7 +543,7 @@ fn branches_tab_previews_merge_and_remote_history_without_switching() {
     let remote = wide.backend().to_string();
     assert!(remote.contains(r"topic \u{1b}[31m"), "{remote}");
     assert!(
-        remote.contains("2020-02-03 · Sindri Regression"),
+        remote.contains("2020-02-03 · Omagit Regression"),
         "{remote}"
     );
     assert!(!remote.contains("merge topic"));
@@ -1576,7 +1576,7 @@ impl Fixture {
         fs::create_dir_all(&parent).unwrap();
         let root = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!("sindri-regression-{}-{id}", std::process::id()));
+            let candidate = parent.join(format!("omagit-regression-{}-{id}", std::process::id()));
             match fs::create_dir(&candidate) {
                 Ok(()) => break candidate,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
@@ -1589,8 +1589,8 @@ impl Fixture {
         };
         fs::create_dir(&fixture.repo).unwrap();
         fixture.git(&["init", "-q", "-b", "main"]);
-        fixture.git(&["config", "user.name", "Sindri Regression"]);
-        fixture.git(&["config", "user.email", "sindri@example.invalid"]);
+        fixture.git(&["config", "user.name", "Omagit Regression"]);
+        fixture.git(&["config", "user.email", "omagit@example.invalid"]);
         fixture.git(&["config", "core.hooksPath", ".git/no-hooks"]);
         fixture
     }

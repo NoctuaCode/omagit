@@ -290,6 +290,15 @@ fn parse_request(value: &Value) -> io::Result<Request> {
         identity: number(value, "id")?.to_string(),
         title: text(value, "title"),
         author: text(&value["author"], "username"),
+        created_at: text(value, "created_at"),
+        updated_at: text(value, "updated_at"),
+        status: match value["state"].as_str() {
+            Some("opened") => RequestStatus::Open,
+            Some("closed") => RequestStatus::Closed,
+            Some("merged") => RequestStatus::Merged,
+            Some("locked") => RequestStatus::Locked,
+            _ => RequestStatus::Unknown,
+        },
         source: text(value, "source_branch"),
         target: text(value, "target_branch"),
         draft: draft_flag(value),
@@ -454,6 +463,19 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "c30caf1e332959323e6559e6f1cc110daebe0457";
+
+    #[test]
+    fn gitlab_request_keeps_dates_and_uses_lifecycle_status() {
+        let value = json!({
+            "iid": 7, "id": 71, "state": "opened", "draft": true,
+            "created_at": "2026-10-01T07:30:00.000Z", "updated_at": "2026-10-02T09:00:00.000Z",
+            "detailed_merge_status": "need_rebase"
+        });
+        let request = parse_request(&value).unwrap();
+        assert_eq!(request.status.label(request.draft), "Draft");
+        assert_eq!(request.created_at, "2026-10-01T07:30:00.000Z");
+        assert_eq!(request.updated_at, "2026-10-02T09:00:00.000Z");
+    }
 
     #[test]
     fn gitlab_comments_and_descriptions_cannot_implicitly_execute_actions() {

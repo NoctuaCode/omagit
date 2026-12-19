@@ -25,7 +25,7 @@ query ReviewProjects($after: String, $state: MergeRequestState!) {
 const REQUESTS: &str = r#"
 query ReviewRequests($path: ID!, $after: String!, $state: MergeRequestState!) {
   project(fullPath: $path) {
-    mergeRequests(state: $state, first: 25, after: $after) {
+    mergeRequests(state: $state, first: 100, after: $after) {
       nodes { iid }
       pageInfo { hasNextPage endCursor }
     }
@@ -34,14 +34,18 @@ query ReviewRequests($path: ID!, $after: String!, $state: MergeRequestState!) {
 "#;
 
 impl Server {
-    pub(super) fn gitlab_catalog(&self, filter: Filter) -> io::Result<Vec<Repository>> {
+    pub(super) fn gitlab_catalog(
+        &self,
+        filter: Filter,
+        mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let state = match filter {
             Filter::Open => "opened",
             Filter::Closed => "closed",
             Filter::Merged => "merged",
         };
-        let mut repositories = Vec::new();
         let mut cursor = Cursor::default();
+        let mut pending_counts = Vec::new();
         loop {
             let reply = self
                 .gitlab_catalog_query(PROJECTS, json!({"after": cursor.after, "state": state}))?;
@@ -53,51 +57,63 @@ impl Server {
                 ));
             }
             let projects = &data["projects"];
+            let has_next = cursor.advance(next_cursor(projects)?)?;
+            let mut repositories = Vec::new();
             for project in nodes(projects)? {
                 let path = project["fullPath"]
                     .as_str()
                     .ok_or_else(|| invalid_catalog("missing project fullPath"))?;
-                if let Some(repository) = self.gitlab_catalog_match(project, path, state)? {
-                    repositories.push(repository);
+                let mut scan = RequestScan::default();
+                let mut more = scan.add_page(project)?;
+                // A page can have no visible nodes and still have a next page.
+                while more && scan.total == 0 {
+                    more = self.gitlab_request_page(path, state, &mut scan)?;
+                }
+                if scan.total != 0 {
+                    repositories.push(Repository {
+                        path: path.to_owned(),
+                        count: (!more).then_some(scan.total),
+                    });
+                    if more {
+                        pending_counts.push((path.to_owned(), scan));
+                    }
                 }
             }
-            if !cursor.advance(next_cursor(projects)?)? {
-                return Ok(repositories);
+            if !publish(repositories)? {
+                return Ok(());
+            }
+            if !has_next {
+                break;
             }
         }
+
+        // Finish counts after discovering repositories so large histories don't
+        // delay showing the rest of the catalog.
+        for (path, mut scan) in pending_counts {
+            while self.gitlab_request_page(&path, state, &mut scan)? {
+                if !publish(Vec::new())? {
+                    return Ok(());
+                }
+            }
+            if !publish(vec![Repository {
+                path,
+                count: Some(scan.total),
+            }])? {
+                break;
+            }
+        }
+        Ok(())
     }
 
-    fn gitlab_catalog_match(
-        &self,
-        project: &Value,
-        path: &str,
-        state: &str,
-    ) -> io::Result<Option<Repository>> {
-        let mut cursor = Cursor::default();
-        let mut reply = None;
-        loop {
-            let project = match &reply {
-                Some(reply) => catalog_data(reply)?
-                    .get("project")
-                    .ok_or_else(|| invalid_catalog("missing project"))?,
-                None => project,
-            };
-            match request_page(project)? {
-                RequestPage::Match(count) => {
-                    return Ok(Some(Repository {
-                        path: path.to_owned(),
-                        count,
-                    }));
-                }
-                RequestPage::Empty => return Ok(None),
-                // A page can have no visible nodes and still have a next page.
-                RequestPage::Next(next) => cursor.advance(Some(next))?,
-            };
-            reply = Some(self.gitlab_catalog_query(
-                REQUESTS,
-                json!({"path": path, "after": cursor.after, "state": state}),
-            )?);
-        }
+    fn gitlab_request_page(&self, path: &str, state: &str, scan: &mut RequestScan) -> io::Result<bool> {
+        let reply = self.gitlab_catalog_query(
+            REQUESTS,
+            json!({"path": path, "after": scan.cursor.after, "state": state}),
+        )?;
+        let project = catalog_data(&reply)?
+            .get("project")
+            .ok_or_else(|| invalid_catalog("missing project"))?;
+        scan.add_page(project)
     }
 
     fn gitlab_catalog_query(&self, query: &str, variables: Value) -> io::Result<Value> {
@@ -173,29 +189,30 @@ impl Cursor {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum RequestPage<'a> {
-    Empty,
-    Next(&'a str),
-    Match(Option<u64>),
+#[derive(Default)]
+struct RequestScan {
+    total: u64,
+    cursor: Cursor,
 }
 
-fn request_page(project: &Value) -> io::Result<RequestPage<'_>> {
-    if project.is_null() || project.get("mergeRequests") == Some(&Value::Null) {
-        return Ok(RequestPage::Empty);
+impl RequestScan {
+    fn add_page(&mut self, project: &Value) -> io::Result<bool> {
+        if project.is_null() || project.get("mergeRequests") == Some(&Value::Null) {
+            return if self.cursor.after.is_some() {
+                Err(invalid_catalog("lost access while counting merge requests"))
+            } else {
+                Ok(false)
+            };
+        }
+        let requests = &project["mergeRequests"];
+        let nodes = nodes(requests)?;
+        if nodes.iter().any(|node| !node["iid"].is_string()) {
+            return Err(invalid_catalog("missing merge request iid"));
+        }
+        let more = self.cursor.advance(next_cursor(requests)?)?;
+        self.total += nodes.len() as u64;
+        Ok(more)
     }
-    let requests = &project["mergeRequests"];
-    let nodes = nodes(requests)?;
-    let next = next_cursor(requests)?;
-    if nodes.is_empty() {
-        return Ok(next.map_or(RequestPage::Empty, RequestPage::Next));
-    }
-    if nodes.iter().any(|node| !node["iid"].is_string()) {
-        return Err(invalid_catalog("missing merge request iid"));
-    }
-    Ok(RequestPage::Match(
-        next.is_none().then_some(nodes.len() as u64),
-    ))
 }
 
 #[cfg(test)]
@@ -203,27 +220,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_reports_counts_when_all_visible_requests_were_seen() {
-        let mut project = json!({"mergeRequests": {
-            "nodes": [{"iid": "14"}],
-            "pageInfo": {"hasNextPage": true, "endCursor": "next"}
-        }});
-        assert_eq!(request_page(&project).unwrap(), RequestPage::Match(None));
-        project["mergeRequests"]["pageInfo"] = json!({"hasNextPage": false});
-        assert_eq!(request_page(&project).unwrap(), RequestPage::Match(Some(1)));
+    fn counts_visible_requests_across_pages_including_a_redacted_page() {
+        let mut scan = RequestScan::default();
+        let project = |nodes, cursor: Option<&str>| {
+            json!({"mergeRequests": {
+                "nodes": nodes,
+                "pageInfo": {"hasNextPage": cursor.is_some(), "endCursor": cursor}
+            }})
+        };
+        assert!(
+            scan.add_page(&project(json!([{"iid": "14"}]), Some("a")))
+                .unwrap()
+        );
+        assert!(scan.add_page(&project(json!([]), Some("b"))).unwrap());
+        assert!(
+            !scan
+                .add_page(&project(json!([{"iid": "2"}, {"iid": "3"}]), None))
+                .unwrap()
+        );
+        assert_eq!(scan.total, 3);
     }
 
     #[test]
-    fn follows_redacted_pages_without_inventing_a_match() {
-        let mut project = json!({"mergeRequests": {
-            "nodes": [],
-            "pageInfo": {"hasNextPage": true, "endCursor": "next"}
-        }});
-        assert_eq!(request_page(&project).unwrap(), RequestPage::Next("next"));
-        project["mergeRequests"]["pageInfo"] = json!({"hasNextPage": true, "endCursor": null});
-        assert!(request_page(&project).is_err());
-        project["mergeRequests"] = Value::Null;
-        assert_eq!(request_page(&project).unwrap(), RequestPage::Empty);
+    fn does_not_report_a_partial_count_on_lost_access() {
+        let mut scan = RequestScan::default();
+        let project = json!({"mergeRequests": null});
+        assert!(!scan.add_page(&project).unwrap());
+        assert!(
+            scan.add_page(&json!({"mergeRequests": {
+                "nodes": [{"iid": "14"}],
+                "pageInfo": {"hasNextPage": true, "endCursor": "next"}
+            }}))
+            .unwrap()
+        );
+        assert!(scan.add_page(&project).is_err());
     }
 
     #[test]

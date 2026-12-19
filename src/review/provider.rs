@@ -37,12 +37,38 @@ pub(super) struct Request {
     pub identity: String,
     pub title: String,
     pub author: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub status: RequestStatus,
     pub source: String,
     pub target: String,
     pub draft: bool,
     pub head: String,
     pub diff_version: Vec<String>,
     pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RequestStatus {
+    Open,
+    Closed,
+    Merged,
+    Locked,
+    #[default]
+    Unknown,
+}
+
+impl RequestStatus {
+    pub fn label(self, draft: bool) -> &'static str {
+        match self {
+            Self::Open if draft => "Draft",
+            Self::Open => "Open",
+            Self::Closed => "Closed",
+            Self::Merged => "Merged",
+            Self::Locked => "Locked",
+            Self::Unknown => "Unknown",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -172,7 +198,7 @@ impl Project {
     pub fn discover(root: &Path) -> io::Result<Self> {
         let mut git = git(root);
         let remotes = utf8(output(git.args(["remote"]).output()?)?)?;
-        let configured = git_setting(root, "sindri.reviewRemote")?;
+        let configured = git_setting(root, "omagit.reviewRemote")?;
         let mut names = remotes.lines();
         let remote = if let Some(configured) = configured.as_deref() {
             remotes.lines().find(|&name| name == configured)
@@ -181,9 +207,9 @@ impl Project {
         } else {
             names.next().filter(|_| names.next().is_none())
         }
-        .ok_or_else(|| io::Error::other("Set sindri.reviewRemote to a hosted Git remote."))?;
+        .ok_or_else(|| io::Error::other("Set omagit.reviewRemote to a hosted Git remote."))?;
         let (host, mut path, web_remote) = remote_project(root, remote)?;
-        let configured_forge = git_setting(root, "sindri.reviewProvider")?;
+        let configured_forge = git_setting(root, "omagit.reviewProvider")?;
         let forge = match configured_forge.as_deref() {
             Some("github") => Forge::Github,
             Some("gitlab") => Forge::Gitlab,
@@ -191,7 +217,7 @@ impl Project {
             None => Forge::Gitlab,
             Some(_) => {
                 return Err(io::Error::other(
-                    "sindri.reviewProvider must be github or gitlab.",
+                    "omagit.reviewProvider must be github or gitlab.",
                 ));
             }
         };
@@ -439,21 +465,25 @@ impl Server {
         }
     }
 
-    pub fn catalog(&self, filter: Filter) -> io::Result<Vec<Repository>> {
-        let pinned = self.pin("sindri/catalog")?;
-        let mut repositories = match self.forge {
-            Forge::Github => pinned.github_catalog(filter)?,
-            Forge::Gitlab => pinned.gitlab_catalog(filter)?,
+    pub fn catalog(
+        &self,
+        filter: Filter,
+        mut publish: impl FnMut(Vec<Repository>) -> bool,
+    ) -> io::Result<()> {
+        let pinned = self.pin("omagit/catalog")?;
+        let mut publish_page = |repositories: Vec<Repository>| {
+            // Provider paths are later interpolated into API endpoint segments.
+            if repositories.iter().any(|repo| !valid_path(&repo.path)) {
+                return Err(io::Error::other(
+                    "Provider returned an invalid repository path.",
+                ));
+            }
+            Ok(publish(repositories))
         };
-        // Provider paths are later interpolated into API endpoint segments.
-        if repositories.iter().any(|repo| !valid_path(&repo.path)) {
-            return Err(io::Error::other(
-                "Provider returned an invalid repository path.",
-            ));
+        match self.forge {
+            Forge::Github => pinned.github_catalog(filter, &mut publish_page),
+            Forge::Gitlab => pinned.gitlab_catalog(filter, &mut publish_page),
         }
-        repositories.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        repositories.dedup_by(|a, b| a.path == b.path);
-        Ok(repositories)
     }
 }
 

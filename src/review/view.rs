@@ -187,15 +187,18 @@ impl DetailView {
             Target::Text,
         );
         page.text(
-            &format!(
-                "{} → {}{}",
-                request.source,
-                request.target,
-                if request.draft { "  ·  Draft" } else { "" }
-            ),
+            &format!("{} → {}", request.source, request.target),
             colors.base,
             Target::Text,
         );
+        for (label, value) in [
+            ("Created", request.created_at.as_str()),
+            ("Last updated", request.updated_at.as_str()),
+            ("Status", request.status.label(request.draft)),
+        ] {
+            let value = if value.is_empty() { "Not reported" } else { value };
+            page.text(&format!("{label}: {value}"), colors.base, Target::Text);
+        }
         page.heading("Description");
         page.text(
             if request.description.is_empty() {
@@ -616,9 +619,11 @@ impl Reviews {
         palette: Palette,
     ) {
         let colors = Colors::new(settings, palette);
+        let catalog = self.catalog.as_ref().filter(|_| self.project.is_none());
         let status = if self.status.is_empty() {
             self.load_error
                 .as_deref()
+                .or_else(|| catalog.and_then(|catalog| catalog.error.as_deref()))
                 .or_else(|| self.servers.as_ref().map(|list| list.warning.as_str()))
                 .unwrap_or_default()
         } else {
@@ -638,7 +643,20 @@ impl Reviews {
             Filter::Closed => "Closed",
             Filter::Merged => "Merged",
         };
-        let catalog_view = self.project.is_none() && self.catalog.is_some();
+        let catalog_view = catalog.is_some();
+        let action_rows = self.queue.len() + self.drafts.len();
+        let action_height = if left.height >= 3 {
+            let wanted = u16::try_from(action_rows.max(1) + 1).unwrap_or(u16::MAX);
+            wanted.min((left.height / 3).max(2))
+        } else {
+            0
+        };
+        left.height -= action_height;
+        self.draw_actions(
+            frame,
+            Rect::new(left.x, left.bottom(), left.width, action_height),
+            colors,
+        );
         if let Some(list) = &self.servers {
             let height = if catalog_view || left.height <= 3 {
                 left.height
@@ -650,18 +668,17 @@ impl Reviews {
             left.y += height;
             left.height -= height;
         }
-        if catalog_view {
-            let busy = self.busy() || self.list_needed;
-            let catalog = self.catalog.as_mut().unwrap();
+        if let Some(catalog) = self.catalog.as_mut().filter(|_| catalog_view) {
+            let loading = catalog.needed || catalog.updates.is_some();
             let area = right;
             let title = catalog.server.label();
             let count = catalog.repositories.len();
-            let summary = if busy {
-                "Loading…".into()
-            } else if count == 1 {
-                "1 repository".into()
-            } else {
-                format!("{count} repositories")
+            let summary = match (count, loading, catalog.error.is_some()) {
+                (0, true, _) => "Loading…".into(),
+                (_, true, _) => format!("{count} found · Loading…"),
+                (_, false, true) => format!("{count} found · R to retry"),
+                (1, false, false) => "1 repository".into(),
+                (_, false, false) => format!("{count} repositories"),
             };
             let panel = Block::new()
                 .borders(Borders::TOP | Borders::LEFT)
@@ -676,10 +693,10 @@ impl Reviews {
                 ));
             let inner = panel.inner(area);
             frame.render_widget(panel, area);
-            if busy || catalog.repositories.is_empty() {
-                let message = if busy {
+            if catalog.repositories.is_empty() {
+                let message = if loading {
                     "Loading repositories…"
-                } else if self.load_error.is_none() {
+                } else if catalog.error.is_none() {
                     "No repositories have requests in this state."
                 } else {
                     "Press R to retry."
@@ -708,8 +725,12 @@ impl Reviews {
                         colors.heading
                     };
                     let mut label = repository.path.clone();
-                    if let Some(count) = repository.count {
-                        let _ = write!(label, " · {count}");
+                    match repository.count {
+                        Some(count) => {
+                            let _ = write!(label, " · {count}");
+                        }
+                        None if loading => label.push_str(" · Counting…"),
+                        None => label.push_str(" · Count unavailable"),
                     }
                     frame.render_widget(
                         Paragraph::new(label).style(style),
@@ -740,7 +761,7 @@ impl Reviews {
         if self.requests.is_empty() {
             let item = if self.project.is_none() {
                 "No current project."
-            } else if self.busy() || self.list_needed {
+            } else if self.job.is_some() || self.list_needed {
                 "Loading requests…"
             } else if self.load_error.is_some() {
                 "Press R to reload."
@@ -838,7 +859,7 @@ impl Reviews {
             } else {
                 let text = if self.project.is_none() {
                     "Choose a server on the left."
-                } else if self.busy() || self.detail_needed {
+                } else if self.job.is_some() || self.detail_needed {
                     "Loading preview…"
                 } else if !self.requests.is_empty() {
                     "Preview unavailable. Press R to reload."
@@ -854,6 +875,66 @@ impl Reviews {
             }
         }
         self.draw_modal(frame, colors);
+    }
+
+    fn draw_actions(&mut self, frame: &mut Frame<'_>, area: Rect, colors: Colors) {
+        if area.is_empty() {
+            return;
+        }
+        let focused = self.focus == Focus::Actions;
+        let panel = Block::new()
+            .borders(Borders::TOP)
+            .border_style(if focused { colors.heading } else { colors.muted })
+            .title(format!(
+                " Drafts {} / Pending {} ",
+                self.drafts.len(),
+                self.queue.len()
+            ));
+        let inner = panel.inner(area);
+        frame.render_widget(panel, area);
+        let count = self.queue.len() + self.drafts.len();
+        if count == 0 {
+            frame.render_widget(
+                Paragraph::new("No drafts or actions").style(colors.muted),
+                inner,
+            );
+            return;
+        }
+        let height = usize::from(inner.height);
+        self.action_top = reveal(self.action_top, self.action_cursor, height, count);
+        for index in self.action_top..(self.action_top + height).min(count) {
+            let (kind, target, text) = if let Some(entry) = self.queue.get(index) {
+                (
+                    entry.kind.label(),
+                    &entry.target,
+                    entry.target.request.title.as_str(),
+                )
+            } else {
+                let draft = &self.drafts[index - self.queue.len()];
+                ("Draft", &draft.target, draft.comment.body.trim_start())
+            };
+            let snippet = text.lines().next().unwrap_or_default();
+            let label = format!(
+                "{kind} {}{} · {}",
+                target.project.marker(),
+                target.request.number,
+                safe_text(snippet.as_bytes()),
+            );
+            let style = if index == self.action_cursor {
+                if focused { colors.selected } else { colors.heading }
+            } else {
+                colors.base
+            };
+            frame.render_widget(
+                Paragraph::new(label).style(style),
+                Rect::new(
+                    inner.x,
+                    inner.y + (index - self.action_top) as u16,
+                    inner.width,
+                    1,
+                ),
+            );
+        }
     }
 
     fn draw_servers(&mut self, frame: &mut Frame<'_>, area: Rect, colors: Colors) {
@@ -904,11 +985,27 @@ impl Reviews {
     }
 
     pub(crate) fn bindings(&self, width: u16, prefix: char) -> Line<'static> {
-        let badge = format!(
-            " p Queue:{} · Drafts:{} ",
-            self.queue.len(),
-            self.drafts.len()
-        );
+        if self.focus == Focus::Actions {
+            let (full, short) = if self.action_cursor < self.queue.len() {
+                (
+                    " ↑↓ Select · Enter Review · Delete Remove · Tab Focus ",
+                    " Enter Review · Del Remove ",
+                )
+            } else if !self.drafts.is_empty() {
+                (
+                    " ↑↓ Select · Enter Edit · P Queue publish · Delete Queue discard · Tab Focus ",
+                    " Enter Edit · P Publish · Del Discard ",
+                )
+            } else {
+                (" Drafts / Pending · Tab Focus ", " Tab Focus ")
+            };
+            let help = if full.width() <= usize::from(width) {
+                full
+            } else {
+                short
+            };
+            return Line::from(help).alignment(Alignment::Center);
+        }
         let navigation = if self.focus == Focus::Servers {
             "↑↓ Server · Enter Select · Tab Focus"
         } else if self.catalog.is_some() && self.project.is_none() {
@@ -927,10 +1024,10 @@ impl Reviews {
                 " c Global · i Inline ",
             )
         } else {
-            ("", "", " s Servers · p Queue ")
+            ("", "", " s Servers · p Drafts/Pending ")
         };
         let full = format!(
-            " s Focus servers  o Open · x Closed · g Merged  {navigation}{comments}  {badge} Ctrl+{} More ",
+            " s Focus servers  o Open · x Closed · g Merged  {navigation}{comments}  p Drafts/Pending  Ctrl+{} More ",
             prefix.to_ascii_uppercase()
         );
         let width = usize::from(width);
@@ -940,7 +1037,7 @@ impl Reviews {
             let compact = if self.focus == Focus::Servers {
                 format!(" ↑↓ Server · Enter Select · Tab Focus{short_comments} ")
             } else {
-                format!(" s Servers  o/x/g Filter{short_comments}  {badge}")
+                format!(" s Servers  o/x/g Filter{short_comments}  p Drafts/Pending ")
             };
             if compact.width() <= width {
                 compact
@@ -975,7 +1072,7 @@ impl Reviews {
         );
         let (title, help, lines, scroll) = match modal {
             Modal::Input { target, kind, text } => {
-                let lines = text
+                let lines: Vec<_> = text
                     .split('\n')
                     .map(|line| Line::from(safe_text(line.as_bytes()).into_owned()))
                     .collect();
@@ -990,50 +1087,23 @@ impl Reviews {
                     target.project.marker(),
                     target.request.number
                 );
-                if let InputKind::Comment(anchor) = kind {
-                    location(&mut title, anchor.as_ref());
+                match kind {
+                    InputKind::Comment(anchor) => location(&mut title, anchor.as_ref()),
+                    InputKind::EditDraft(id) => {
+                        let _ = write!(title, " · {}", target.label());
+                        let anchor = self
+                            .drafts
+                            .iter()
+                            .find(|draft| draft.id == *id)
+                            .and_then(|draft| draft.comment.anchor.as_ref());
+                        location(&mut title, anchor);
+                    }
+                    _ => (),
                 }
                 (format!("{title} "), help, lines, usize::MAX)
             }
-            Modal::Queue => {
-                let amount = usize::from(height - 2);
-                let top = self.queue_cursor.saturating_add(1).saturating_sub(amount);
-                let lines = if self.queue.is_empty() {
-                    vec![Line::from("No actions queued.")]
-                } else {
-                    self.queue
-                        .iter()
-                        .enumerate()
-                        .skip(top)
-                        .take(amount)
-                        .map(|(index, entry)| {
-                            let title = format!(
-                                "{} · {}{} · {}",
-                                entry.kind.label(),
-                                entry.target.project.marker(),
-                                entry.target.request.number,
-                                entry.target.label(),
-                            );
-                            Line::styled(
-                                safe_text(title.as_bytes()).into_owned(),
-                                if index == self.queue_cursor {
-                                    colors.selected
-                                } else {
-                                    colors.base
-                                },
-                            )
-                        })
-                        .collect()
-                };
-                (
-                    " Pending review actions ".into(),
-                    " Enter Review · Delete Remove · Esc Back ",
-                    lines,
-                    0,
-                )
-            }
             Modal::Confirm { scroll, .. } => {
-                let entry = &self.queue[self.queue_cursor];
+                let entry = &self.queue[self.action_cursor];
                 let project = &entry.target.project;
                 let request = &entry.target.request;
                 let mut text = format!(
@@ -1117,10 +1187,7 @@ impl Reviews {
             .title(safe_text(title.as_bytes()).into_owned())
             .title_bottom(help);
         let inner = panel.inner(rect);
-        let mut paragraph = Paragraph::new(lines).style(colors.base);
-        if !matches!(modal, Modal::Queue) {
-            paragraph = paragraph.wrap(Wrap { trim: false });
-        }
+        let paragraph = Paragraph::new(lines).style(colors.base).wrap(Wrap { trim: false });
         let max = paragraph
             .line_count(inner.width)
             .saturating_sub(usize::from(inner.height));

@@ -628,7 +628,7 @@ impl Workspace {
             &head,
             "--no-gpg-sign",
             "-m",
-            "index on Sindri stash",
+            "index on Omagit stash",
         ]))?;
         paths(
             index().args(["add", "-u"]),
@@ -655,14 +655,14 @@ impl Workspace {
                 &tree,
                 "--no-gpg-sign",
                 "-m",
-                "untracked files on Sindri stash",
+                "untracked files on Omagit stash",
             ]))?;
             commit.args(["-p", &untracked]);
         }
-        let stash = self.oid(commit.args(["--no-gpg-sign", "-m", "Sindri: selected changes"]))?;
+        let stash = self.oid(commit.args(["--no-gpg-sign", "-m", "Omagit: selected changes"]))?;
         checked(
             self.git()
-                .args(["stash", "store", "-m", "Sindri: selected changes", &stash]),
+                .args(["stash", "store", "-m", "Omagit: selected changes", &stash]),
         )?;
         let cleanup = || {
             let now = targets
@@ -1690,7 +1690,7 @@ struct ScratchIndex {
 impl ScratchIndex {
     fn new(parent: &Path) -> io::Result<Self> {
         for attempt in 0..100 {
-            let directory = parent.join(format!("sindri-stash-{}-{attempt}", std::process::id()));
+            let directory = parent.join(format!("omagit-stash-{}-{attempt}", std::process::id()));
             match fs::create_dir(&directory) {
                 Ok(()) => {
                     return Ok(Self {

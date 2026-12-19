@@ -2,7 +2,7 @@ use std::{env, fs, os::unix::fs::PermissionsExt};
 
 use super::*;
 
-const PROFILE_FILE: &str = "sindri/review-servers.toml";
+const PROFILE_FILE: &str = "omagit/review-servers.toml";
 
 pub(in crate::review) fn discover_servers() -> (Vec<Server>, String) {
     let config = crate::desktop::config_home();

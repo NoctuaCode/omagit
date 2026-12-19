@@ -25,34 +25,42 @@ query ReviewRepositories($cursor: String, $states: [PullRequestState!]!) {
 "#;
 
 impl Server {
-    pub(super) fn github_catalog(&self, filter: Filter) -> io::Result<Vec<Repository>> {
+    pub(super) fn github_catalog(
+        &self,
+        filter: Filter,
+        publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let state = match filter {
             Filter::Open => "OPEN",
             Filter::Closed => "CLOSED",
             Filter::Merged => "MERGED",
         };
-        collect_repositories(|cursor| {
-            self.api(
-                "graphql",
-                "POST",
-                Some(json!({
-                    "query": REPOSITORIES,
-                    "variables": { "cursor": cursor, "states": [state] },
-                })),
-            )
-        })
+        scan_repositories(
+            |cursor| {
+                self.api(
+                    "graphql",
+                    "POST",
+                    Some(json!({
+                        "query": REPOSITORIES,
+                        "variables": { "cursor": cursor, "states": [state] },
+                    })),
+                )
+            },
+            publish,
+        )
     }
 }
 
-fn collect_repositories(
+fn scan_repositories(
     mut fetch: impl FnMut(Option<&str>) -> io::Result<Value>,
-) -> io::Result<Vec<Repository>> {
-    let mut repositories = Vec::new();
+    mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+) -> io::Result<()> {
     let mut cursor: Option<String> = None;
     let mut previous = HashSet::new();
     loop {
         let data = github_graphql_data(fetch(cursor.as_deref())?)?;
         let connection = &data["viewer"]["repositories"];
+        let mut repositories = Vec::new();
         for node in github_array(connection, "nodes")? {
             let path = github_string(node, "nameWithOwner")?;
             let count = node["pullRequests"]["totalCount"].as_u64().ok_or_else(|| {
@@ -70,8 +78,8 @@ fn collect_repositories(
         }
 
         let page_info = &connection["pageInfo"];
-        match page_info["hasNextPage"].as_bool() {
-            Some(false) => return Ok(repositories),
+        let has_next = match page_info["hasNextPage"].as_bool() {
+            Some(false) => false,
             Some(true) => {
                 let next = github_string(page_info, "endCursor")?;
                 if let Some(current) = cursor.take() {
@@ -84,6 +92,7 @@ fn collect_repositories(
                     ));
                 }
                 cursor = Some(next.to_owned());
+                true
             }
             None => {
                 return Err(io::Error::new(
@@ -91,6 +100,9 @@ fn collect_repositories(
                     "GitHub response did not contain repository pagination data.",
                 ));
             }
+        };
+        if !publish(repositories)? || !has_next {
+            return Ok(());
         }
     }
 }
@@ -108,22 +120,29 @@ mod tests {
 
     #[test]
     fn github_catalog_keeps_exact_counts_after_a_page_without_matches() {
-        let repositories = collect_repositories(|cursor| {
-            Ok(match cursor {
-                None => page(
-                    json!([{ "nameWithOwner": "account/empty", "pullRequests": { "totalCount": 0 } }]),
-                    Some("page-2"),
-                ),
-                Some("page-2") => page(
-                    json!([
-                        { "nameWithOwner": "team/project", "pullRequests": { "totalCount": 1200 } },
-                        { "nameWithOwner": "other/project", "pullRequests": { "totalCount": 1 } },
-                    ]),
-                    None,
-                ),
-                Some(_) => panic!("unexpected cursor"),
-            })
-        })
+        let mut repositories = Vec::new();
+        scan_repositories(
+            |cursor| {
+                Ok(match cursor {
+                    None => page(
+                        json!([{ "nameWithOwner": "account/empty", "pullRequests": { "totalCount": 0 } }]),
+                        Some("page-2"),
+                    ),
+                    Some("page-2") => page(
+                        json!([
+                            { "nameWithOwner": "team/project", "pullRequests": { "totalCount": 1200 } },
+                            { "nameWithOwner": "other/project", "pullRequests": { "totalCount": 1 } },
+                        ]),
+                        None,
+                    ),
+                    Some(_) => panic!("unexpected cursor"),
+                })
+            },
+            |page| {
+                repositories.extend(page);
+                Ok(true)
+            },
+        )
         .unwrap();
         let rows: Vec<_> = repositories
             .iter()
@@ -138,18 +157,42 @@ mod tests {
     #[test]
     fn github_catalog_rejects_a_cursor_cycle() {
         let mut pages = ["a", "b", "a"].into_iter();
-        let result = collect_repositories(|_| Ok(page(json!([]), Some(pages.next().unwrap()))));
+        let result = scan_repositories(
+            |_| Ok(page(json!([]), Some(pages.next().unwrap()))),
+            |_| Ok(true),
+        );
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
 
     #[test]
     fn github_catalog_does_not_treat_an_unknown_count_as_zero() {
-        let result = collect_repositories(|_| {
-            Ok(page(
-                json!([{ "nameWithOwner": "team/project", "pullRequests": null }]),
-                None,
-            ))
-        });
+        let result = scan_repositories(
+            |_| {
+                Ok(page(
+                    json!([{ "nameWithOwner": "team/project", "pullRequests": null }]),
+                    None,
+                ))
+            },
+            |_| Ok(true),
+        );
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn first_catalog_page_is_usable_without_fetching_the_next_page() {
+        scan_repositories(
+            |cursor| {
+                assert_eq!(cursor, None, "the consumer stopped after the first page");
+                Ok(page(
+                    json!([{ "nameWithOwner": "team/project", "pullRequests": { "totalCount": 2 } }]),
+                    Some("page-2"),
+                ))
+            },
+            |repositories| {
+                assert_eq!(repositories[0].path, "team/project");
+                Ok(false)
+            },
+        )
+        .unwrap();
     }
 }

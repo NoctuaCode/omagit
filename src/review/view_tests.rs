@@ -1,5 +1,5 @@
 use super::*;
-use crate::review::provider::{Account, DiffFile, Note, Project, Request};
+use crate::review::provider::{Account, DiffFile, Note, Project, Request, RequestStatus};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -12,6 +12,9 @@ fn review() -> Reviews {
         identity: "request-seven".into(),
         title: "Improve review navigation".into(),
         author: "author".into(),
+        created_at: "2026-10-01T07:30:00Z".into(),
+        updated_at: "2026-10-02T09:00:00Z".into(),
+        status: RequestStatus::Open,
         source: "topic".into(),
         target: "main".into(),
         description: "Request description".into(),
@@ -117,6 +120,9 @@ fn review_preview_keeps_comments_at_their_lines_and_folds_in_both_layouts() {
             "Improve review navigation",
             "Author: author",
             "topic → main",
+            "Created: 2026-10-01T07:30:00Z",
+            "Last updated: 2026-10-02T09:00:00Z",
+            "Status: Open",
             "Request description",
             "passed",
             "Global body",
@@ -218,8 +224,52 @@ fn review_drafts_pin_the_selected_side_and_stay_separate_from_other_actions() {
 }
 
 #[test]
+fn draft_and_pending_block_edits_and_queues_the_selected_draft() {
+    let mut reviews = review();
+    let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    for text in ["First comment", "Second comment"] {
+        key(&mut reviews, KeyCode::Char('c'));
+        reviews.paste(text);
+        key(&mut reviews, KeyCode::Enter);
+    }
+    key(&mut reviews, KeyCode::Char('a'));
+    key(&mut reviews, KeyCode::Char('p'));
+    let screen = draw(&mut reviews, &mut terminal, false);
+    assert!(screen.contains("Drafts 2 / Pending 1") && screen.contains("Approve #7"));
+    assert!(screen.contains("Draft #7 · Second comment"));
+
+    key(&mut reviews, KeyCode::Down);
+    key(&mut reviews, KeyCode::Down);
+    key(&mut reviews, KeyCode::Enter);
+    let screen = draw(&mut reviews, &mut terminal, false);
+    assert!(screen.contains("Edit draft · #7"));
+    reviews.key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        false,
+    );
+    reviews.paste("Edited second comment");
+    key(&mut reviews, KeyCode::Enter);
+    key(&mut reviews, KeyCode::Char('P'));
+    key(&mut reviews, KeyCode::Enter);
+    let screen = draw(&mut reviews, &mut terminal, false);
+    assert!(screen.contains("Publish drafts") && screen.contains("Edited second comment"));
+    assert_eq!(reviews.drafts[0].comment.body, "First comment");
+    assert!(matches!(&reviews.queue[1].kind, PendingKind::Publish(ids) if ids == &[1]));
+
+    key(&mut reviews, KeyCode::Esc);
+    key(&mut reviews, KeyCode::Down);
+    key(&mut reviews, KeyCode::Delete);
+    assert!(matches!(&reviews.queue[2].kind, PendingKind::Cancel(ids) if ids == &[0]));
+    key(&mut reviews, KeyCode::Up);
+    key(&mut reviews, KeyCode::Delete);
+    assert!(matches!(&reviews.queue[1].kind, PendingKind::Cancel(ids) if ids == &[0]));
+    assert_eq!(reviews.drafts.len(), 2);
+}
+
+#[test]
 fn server_sidebar_remains_visible_in_project_and_catalog_views() {
-    use super::super::{Repository, ServerList};
+    use super::super::{CatalogUpdate, Repository, ServerList};
+    use std::{io, sync::mpsc};
 
     let mut reviews = review();
     let server = (**reviews.project.as_deref().unwrap()).clone();
@@ -241,19 +291,49 @@ fn server_sidebar_remains_visible_in_project_and_catalog_views() {
     assert!(screen.contains("> Current project") && screen.contains("Improve review navigation"));
 
     key(&mut reviews, KeyCode::Enter);
-    reviews.list_needed = false;
-    reviews.catalog.as_mut().unwrap().repositories = vec![Repository {
-        path: "team/another".into(),
-        count: Some(3),
-    }];
+    let (send, receive) = mpsc::channel();
+    let catalog = reviews.catalog.as_mut().unwrap();
+    catalog.needed = false;
+    catalog.updates = Some(receive);
+    send.send(CatalogUpdate::Page(vec![
+        Repository {
+            path: "team/another".into(),
+            count: None,
+        },
+        Repository {
+            path: "team/second".into(),
+            count: None,
+        },
+    ]))
+    .unwrap();
+    reviews.tick(false);
     let screen = draw(&mut reviews, &mut terminal, false);
-    assert!(screen.contains("> github.example · gh") && screen.contains("team/another · 3"));
+    assert!(screen.contains("> github.example · gh") && screen.contains("team/another · Counting"));
+    assert!(screen.contains("2 found · Loading"));
 
     key(&mut reviews, KeyCode::Enter);
     let screen = draw(&mut reviews, &mut terminal, false);
     assert!(
         screen.contains("> github.example · gh") && screen.contains("github.example/team/another")
     );
+
+    send.send(CatalogUpdate::Page(vec![Repository {
+        path: "team/another".into(),
+        count: Some(3),
+    }]))
+    .unwrap();
+    send.send(CatalogUpdate::Done(Err(io::Error::other("provider offline"))))
+        .unwrap();
+    reviews.tick(false);
+    key(&mut reviews, KeyCode::Esc);
+    let screen = draw(&mut reviews, &mut terminal, false);
+    assert!(screen.contains("team/another · 3") && screen.contains("2 found · R to retry"));
+    assert!(screen.contains("team/second · Count unavailable"));
+    assert!(screen.contains("Could not finish loading repositories: provider offline"));
+
+    key(&mut reviews, KeyCode::Char('g'));
+    let screen = draw(&mut reviews, &mut terminal, false);
+    assert!(screen.contains("Loading repositories") && !screen.contains("team/another"));
 }
 
 #[test]
