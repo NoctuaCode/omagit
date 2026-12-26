@@ -975,10 +975,9 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
             dirty |= app.projects.tick(app.in_projects && !queued_keys);
             dirty |= app.reviews.tick(app.in_reviews && !queued_keys);
             dirty |= app.pipelines.tick(app.in_pipelines && !queued_keys);
-            let active = app.showing_remote_branches() && !queued_keys;
             dirty |= app
                 .remote_branches
-                .tick(app.remote_project.as_ref().filter(|_| active));
+                .tick(app.remote_project.as_ref().filter(|_| !queued_keys));
         }
         if dirty && !queued_keys {
             app.sync_preview();

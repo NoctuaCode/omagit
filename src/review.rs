@@ -347,6 +347,8 @@ impl Reviews {
     }
 
     pub(crate) fn select_remote(&mut self, project: Option<Arc<Project>>) {
+        // A pending read belongs to the previous scope. Don't block the new list on it.
+        drop(self.job.take());
         self.remote = project;
         self.modal = None;
         self.current_scope();
@@ -575,11 +577,12 @@ impl Reviews {
                 }
             }
         }
-        if !active || self.job.is_some() {
+        if self.job.is_some() {
             return changed;
         }
         let generation = self.generation;
-        if self.list_needed {
+        let preload = self.remote.is_some() && self.catalog.is_none();
+        if self.list_needed && (active || preload) {
             self.list_needed = false;
             let filter = self.filter;
             if let Some(project) = self.project.clone() {
@@ -591,7 +594,8 @@ impl Reviews {
                 }));
                 changed = true;
             }
-        } else if let Some(project) = &self.project
+        } else if active
+            && let Some(project) = &self.project
             && self.detail_needed
         {
             self.detail_needed = false;

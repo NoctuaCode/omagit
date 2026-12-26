@@ -273,10 +273,12 @@ impl Pipelines {
             }));
             return true;
         }
-        if !active || self.modal.is_some() {
+        if self.modal.is_some() {
             return dirty;
         }
-        if let Some(project) = self.discovered.take() {
+        if (active || self.remote.is_some())
+            && let Some(project) = self.discovered.take()
+        {
             self.status = format!("Loading {}…", self.runs_label());
             self.pending = Some(thread::spawn(move || {
                 Reply::List((|| {
@@ -285,7 +287,8 @@ impl Pipelines {
                     Ok((client, pipelines))
                 })())
             }));
-        } else if let (Some(client), Some(id)) = (&self.client, self.selected_pipeline()) {
+        } else if active && let (Some(client), Some(id)) = (&self.client, self.selected_pipeline())
+        {
             if self.loaded_pipeline != Some(id) {
                 self.loaded_pipeline = Some(id);
                 let client = client.clone();
