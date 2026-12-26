@@ -934,6 +934,7 @@ struct App {
     marks: BTreeSet<Node>,
     preview: Option<(Node, Preview)>,
     history: Option<History>,
+    local_branch_count: Option<usize>,
     remote_branches: RemoteBranches,
     reviews: Reviews,
     in_reviews: bool,
@@ -1046,6 +1047,7 @@ impl App {
             marks: BTreeSet::new(),
             preview: None,
             history: None,
+            local_branch_count: None,
             remote_branches: RemoteBranches::default(),
             reviews: Reviews::default(),
             in_reviews: false,
@@ -1133,17 +1135,20 @@ impl App {
     }
 
     fn refresh_history(&mut self) {
-        let (Some(history), Some(workspace)) = (&mut self.history, &self.workspace) else {
+        let Some(workspace) = &self.workspace else {
             return;
         };
         let mut branches = match workspace.branches() {
             Ok(branches) => branches,
             Err(error) => {
-                self.message = error.to_string();
-                history.branches.clear();
-                history.graph.clear();
-                history.cursor = 0;
-                history.loaded = None;
+                self.local_branch_count = None;
+                if let Some(history) = &mut self.history {
+                    self.message = error.to_string();
+                    history.branches.clear();
+                    history.graph.clear();
+                    history.cursor = 0;
+                    history.loaded = None;
+                }
                 return;
             }
         };
@@ -1154,6 +1159,10 @@ impl App {
         {
             branches.insert(0, detached);
         }
+        self.local_branch_count = Some(branches.len());
+        let Some(history) = &mut self.history else {
+            return;
+        };
         history.cursor = history
             .branches
             .get(history.cursor)
@@ -2844,10 +2853,30 @@ impl App {
             Some(ForgeKind::Gitlab) => " 3 MRs ",
             None => " 3 Reviews ",
         };
+        let has_checkout = self.workspace.is_some();
+        let changes = (local && has_checkout).then(|| {
+            self.status.paths.len()
+                + self
+                    .submodules
+                    .iter()
+                    .filter(|path| !self.status.paths.contains_key(*path))
+                    .count()
+        });
+        let branches = if local {
+            self.local_branch_count
+        } else {
+            self.remote_branches.branch_count()
+        };
         let tabs = [
-            (" 0 Projects ", self.in_projects, true),
+            (
+                " 0 Projects ",
+                Some(self.projects.project_count() + usize::from(has_checkout)),
+                self.in_projects,
+                true,
+            ),
             (
                 " 1 Changes ",
+                changes,
                 !self.in_projects
                     && !self.in_reviews
                     && !self.in_pipelines
@@ -2857,32 +2886,61 @@ impl App {
             ),
             (
                 " 2 Branches ",
+                branches,
                 self.history.is_some() || remote_branches,
                 true,
             ),
-            (review_tab, self.in_reviews, true),
-            (self.pipelines.tab_title(), self.in_pipelines, true),
+            (
+                review_tab,
+                self.reviews.request_count(),
+                self.in_reviews,
+                true,
+            ),
+            (
+                self.pipelines.tab_title(),
+                self.pipelines.run_count(),
+                self.in_pipelines,
+                true,
+            ),
         ];
+        let brand = " Omagit ";
+        let find = " / Find ";
+        let width = usize::from(area.width.saturating_sub(2));
+        let full_width = brand.len()
+            + tabs
+                .iter()
+                .map(|(label, count, ..)| {
+                    label.len() + count.map_or(0, |n| 3 + n.checked_ilog10().unwrap_or(0) as usize)
+                })
+                .sum::<usize>();
+        let title = Line::from(
+            std::iter::once(Span::styled(brand, base.fg(palette.accent)))
+                .chain(tabs.into_iter().map(|(label, count, selected, enabled)| {
+                    let style = if !enabled {
+                        border.add_modifier(Modifier::CROSSED_OUT)
+                    } else if selected {
+                        base.fg(palette.background).bg(palette.accent)
+                    } else {
+                        border
+                    };
+                    match count {
+                        Some(n) if full_width <= width => {
+                            Span::styled(format!("{} ({n})", label.trim_end()), style)
+                        }
+                        Some(n) => Span::styled(format!("{label}{n}"), style),
+                        None => Span::styled(label, style),
+                    }
+                }))
+                .collect::<Vec<_>>(),
+        );
+        let show_find = title.width() + find.len() <= width;
         let mut outer = Block::bordered()
             .style(base)
             .border_style(border)
-            .title(Line::from(
-                std::iter::once(Span::styled(" Omagit ", base.fg(palette.accent)))
-                    .chain(tabs.into_iter().map(|(label, selected, enabled)| {
-                        let style = if !enabled {
-                            border.add_modifier(Modifier::CROSSED_OUT)
-                        } else if selected {
-                            base.fg(palette.background).bg(palette.accent)
-                        } else {
-                            border
-                        };
-                        Span::styled(label, style)
-                    }))
-                    .collect::<Vec<_>>(),
-            ))
+            .title(title)
             .title_bottom(self.bindings(area.width.saturating_sub(2), palette));
-        if area.width >= 76 {
-            outer = outer.title(Line::styled(" / Find ", border).alignment(Alignment::Right));
+        if show_find {
+            outer = outer.title(Line::styled(find, border).alignment(Alignment::Right));
         }
         let mut body = outer.inner(area);
         frame.render_widget(outer, area);

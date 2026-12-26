@@ -84,6 +84,7 @@ pub(crate) struct Reviews {
     generation: u64,
     filter: Filter,
     requests: Vec<Summary>,
+    requests_loaded: bool,
     selected: usize,
     list_top: usize,
     detail: Option<DetailView>,
@@ -324,6 +325,10 @@ impl InputKind {
 }
 
 impl Reviews {
+    pub(crate) fn request_count(&self) -> Option<usize> {
+        self.requests_loaded.then(|| self.requests.len())
+    }
+
     pub(crate) fn open(&mut self, root: Option<&Path>) {
         if self.servers.is_none() {
             self.refresh_servers();
@@ -423,6 +428,7 @@ impl Reviews {
     fn set_project(&mut self, project: Option<Arc<Project>>) {
         self.project = project;
         self.requests.clear();
+        self.requests_loaded = false;
         self.selected = 0;
         self.list_top = 0;
         self.focus = if self.project.is_some() || self.catalog.is_some() {
@@ -506,6 +512,7 @@ impl Reviews {
                                 })
                                 .unwrap_or(0);
                             self.requests = requests;
+                            self.requests_loaded = true;
                             self.detail_needed = !self.requests.is_empty();
                             if self.requests.is_empty() && self.focus == Focus::Preview {
                                 self.focus = Focus::List;
@@ -513,6 +520,7 @@ impl Reviews {
                         }
                         Err(error) => {
                             self.requests.clear();
+                            self.requests_loaded = false;
                             self.detail_needed = false;
                             self.load_error = Some(format!("Could not list requests: {error}"));
                         }
@@ -707,6 +715,7 @@ impl Reviews {
         self.filter = filter;
         self.reset_catalog();
         self.requests.clear();
+        self.requests_loaded = false;
         self.selected = 0;
         self.list_top = 0;
         if self.focus == Focus::Preview {

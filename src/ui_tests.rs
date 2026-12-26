@@ -359,6 +359,8 @@ fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
     ));
     let projects = screen(&mut app);
     assert!(projects.contains("github.example/team/widget"));
+    assert!(projects.contains("0 Projects (1)"));
+    assert!(!projects.contains("1 Changes ("));
     assert!(projects.contains("3 PRs") && projects.contains("4 Actions"));
 
     key(&mut app, KeyCode::Char('3'));
@@ -376,6 +378,7 @@ fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
     assert!(!branches.contains("This tab needs a local checkout"));
     assert!(!branches.contains("Commit graph"));
     app.remote_branches = super::RemoteBranches::fixture();
+    assert!(screen(&mut app).contains("2 Branches (2)"));
     find(&mut app, "rls/nxt");
     assert!(screen(&mut app).contains("› release/next"));
     key(&mut app, KeyCode::Enter);
@@ -407,7 +410,9 @@ fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
     key(&mut app, KeyCode::Char('0'));
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Char('1'));
-    assert!(screen(&mut app).contains("local-only.txt"));
+    let changes = screen(&mut app);
+    assert!(changes.contains("local-only.txt"));
+    assert!(changes.contains("1 Changes (1)") && changes.contains("2 Branches (0)"));
     assert_eq!(
         fs::read_to_string(local.repo.join("local-only.txt")).unwrap(),
         "uncommitted work"
@@ -717,6 +722,8 @@ fn branches_tab_previews_merge_and_remote_history_without_switching() {
         "topic",
     ]);
     let mut app = App::new(&fixture.repo);
+    let changes = screen(&mut app);
+    assert!(changes.contains("1 Changes (0)") && changes.contains("2 Branches (3)"));
     key(&mut app, KeyCode::Char('2'));
     app.sync_preview();
     let mut colored = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -765,7 +772,9 @@ fn branches_tab_previews_merge_and_remote_history_without_switching() {
     key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('1'));
     app.sync_preview();
-    assert!(!screen(&mut app).contains("Commit graph"));
+    let changes = screen(&mut app);
+    assert!(!changes.contains("Commit graph"));
+    assert!(changes.contains("2 Branches (3)"));
     assert_eq!(fixture.git(&["branch", "--show-current"]), "main\n");
 }
 

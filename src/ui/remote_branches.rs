@@ -33,6 +33,11 @@ pub(super) struct RemoteBranches {
 }
 
 impl RemoteBranches {
+    pub(super) fn branch_count(&self) -> Option<usize> {
+        (!self.branches.is_empty() || (self.loaded && self.error.is_none()))
+            .then(|| self.branches.len())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
     }

@@ -209,6 +209,12 @@ enum CloneState {
 }
 
 impl Projects {
+    pub(crate) fn project_count(&self) -> usize {
+        self.catalog
+            .as_ref()
+            .map_or(0, |catalog| catalog.repositories.len())
+    }
+
     pub(crate) fn open(&mut self) {
         if self.servers.is_none() {
             self.refresh_servers(false);

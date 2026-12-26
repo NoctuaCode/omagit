@@ -145,6 +145,10 @@ impl Pipelines {
         }
     }
 
+    pub(crate) fn run_count(&self) -> Option<usize> {
+        self.client.as_ref().map(|_| self.pipelines.len())
+    }
+
     fn runs_label(&self) -> &'static str {
         match self.kind {
             Kind::Gitlab => "pipelines",
@@ -318,6 +322,7 @@ impl Pipelines {
                 let scope = project.scope();
                 let kind = project.kind();
                 if self.scope != scope || self.kind != kind {
+                    self.client = None;
                     self.pipelines.clear();
                     self.pipeline_cursor = 0;
                     self.clear_jobs();
