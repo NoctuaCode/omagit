@@ -11,14 +11,17 @@ use std::{
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::{preview::safe_text, ui::panel_search::PanelMatches};
+
+pub(crate) mod projects;
 mod provider;
 mod view;
 
-pub(crate) use provider::pipeline as pipeline_api;
+pub(crate) use provider::{Project, RemoteBranch, pipeline as pipeline_api};
 
 use provider::{
-    Account, Anchor, Details, DraftComment, Filter, Mutation, Project, Repository, Request, Server,
-    Side, Summary, discover_servers,
+    Account, Anchor, Details, DraftComment, Filter, Mutation, Repository, Request, Server, Side,
+    Summary, discover_servers,
 };
 use view::DetailView;
 
@@ -72,6 +75,7 @@ pub(crate) const BINDINGS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub(crate) struct Reviews {
     root: Option<PathBuf>,
+    remote: Option<Arc<Project>>,
     current: Option<Arc<Project>>,
     project: Option<Arc<Project>>,
     catalog: Option<Catalog>,
@@ -153,7 +157,7 @@ impl Catalog {
         }
     }
 
-    fn tick(&mut self, start: bool, filter: Filter) -> bool {
+    fn tick(&mut self, start: bool, filter: Option<Filter>) -> bool {
         let mut changed = false;
         if let Some(updates) = &self.updates {
             loop {
@@ -323,7 +327,7 @@ impl Reviews {
     pub(crate) fn open(&mut self, root: Option<&Path>) {
         if self.servers.is_none() {
             self.refresh_servers();
-            if root.is_none() {
+            if root.is_none() && self.remote.is_none() {
                 self.focus = Focus::Servers;
             }
         }
@@ -331,10 +335,16 @@ impl Reviews {
             && let Some(root) = root
         {
             self.root = Some(root.into());
-            if self.catalog.is_none() {
+            if self.catalog.is_none() && self.remote.is_none() {
                 self.current_scope();
             }
         }
+    }
+
+    pub(crate) fn select_remote(&mut self, project: Option<Arc<Project>>) {
+        self.remote = project;
+        self.modal = None;
+        self.current_scope();
     }
 
     pub(crate) fn refresh(&mut self) {
@@ -427,6 +437,11 @@ impl Reviews {
 
     fn current_scope(&mut self) {
         self.catalog = None;
+        if let Some(remote) = self.remote.clone() {
+            self.current = Some(remote.clone());
+            self.set_project(Some(remote));
+            return;
+        }
         let project = self.root.as_deref().map(Project::discover).transpose();
         match project {
             Ok(project) => {
@@ -471,10 +486,9 @@ impl Reviews {
     }
 
     pub(crate) fn tick(&mut self, active: bool) -> bool {
-        let mut changed = self
-            .catalog
-            .as_mut()
-            .is_some_and(|catalog| catalog.tick(active && self.project.is_none(), self.filter));
+        let mut changed = self.catalog.as_mut().is_some_and(|catalog| {
+            catalog.tick(active && self.project.is_none(), Some(self.filter))
+        });
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let result = self.job.take().unwrap().join();
             changed = true;
@@ -739,16 +753,107 @@ impl Reviews {
                 if page { 8 } else { 1 },
                 self.requests.len(),
             );
-            if next != self.selected {
-                self.selected = next;
-                self.detail = None;
-                self.account = None;
-                self.detail_needed = true;
-                self.load_error = None;
-                self.status.clear();
-                self.fold_exceptions.clear();
+            self.select_request(next);
+        }
+    }
+
+    fn select_request(&mut self, index: usize) {
+        if index != self.selected {
+            self.selected = index;
+            self.detail = None;
+            self.account = None;
+            self.detail_needed = true;
+            self.load_error = None;
+            self.status.clear();
+            self.fold_exceptions.clear();
+        }
+    }
+
+    pub(crate) fn panel_matches<'a>(&'a self, matches: &mut PanelMatches<'a>) -> &'static str {
+        match self.focus {
+            Focus::Servers => {
+                if let Some(list) = &self.servers {
+                    matches.add(0, "Current project");
+                    for (index, server) in list.entries.iter().enumerate() {
+                        matches.add(index + 1, server.label());
+                    }
+                }
+                "Review servers"
+            }
+            Focus::Actions => {
+                for index in 0..self.queue.len() + self.drafts.len() {
+                    matches.add(index, self.action_label(index));
+                }
+                "Drafts / Pending"
+            }
+            Focus::List if self.project.is_none() && self.catalog.is_some() => {
+                if let Some(catalog) = &self.catalog {
+                    for (index, repository) in catalog.repositories.iter().enumerate() {
+                        matches.add(index, repository.path.as_str());
+                    }
+                }
+                "Repositories"
+            }
+            Focus::List => {
+                if let Some(project) = &self.project {
+                    for (index, request) in self.requests.iter().enumerate() {
+                        matches.add(
+                            index,
+                            format!("{}{} {}", project.marker(), request.number, request.title),
+                        );
+                    }
+                }
+                "Reviews"
+            }
+            Focus::Preview => {
+                if let Some(detail) = &self.detail {
+                    detail.panel_matches(matches);
+                }
+                "Review preview"
             }
         }
+    }
+
+    pub(crate) fn jump_to_match(&mut self, index: usize) {
+        match self.focus {
+            Focus::Servers => {
+                if let Some(list) = &mut self.servers {
+                    list.cursor = index;
+                }
+            }
+            Focus::Actions => self.action_cursor = index,
+            Focus::List if self.project.is_none() && self.catalog.is_some() => {
+                if let Some(catalog) = &mut self.catalog {
+                    catalog.cursor = index;
+                }
+            }
+            Focus::List => self.select_request(index),
+            Focus::Preview => {
+                if let Some(detail) = &mut self.detail {
+                    detail.jump_to_match(index);
+                }
+            }
+        }
+    }
+
+    fn action_label(&self, index: usize) -> String {
+        let (kind, target, text) = if let Some(entry) = self.queue.get(index) {
+            (
+                entry.kind.label(),
+                &entry.target,
+                entry.target.request.title.as_str(),
+            )
+        } else {
+            let draft = &self.drafts[index - self.queue.len()];
+            ("Draft", &draft.target, draft.comment.body.trim_start())
+        };
+        let snippet = text.lines().next().unwrap_or_default();
+        format!(
+            "{kind} {}{} · {}",
+            target.project.marker(),
+            target.request.number,
+            safe_text(snippet.as_bytes())
+        )
     }
 
     fn thread(&self) -> Option<&provider::Thread> {
@@ -912,8 +1017,11 @@ impl Reviews {
             }
             KeyCode::Delete | KeyCode::Char('C' | 'P') => {
                 let index = self.queue.len();
-                if self.queue_drafts(draft.target.clone(), vec![draft.id], key == KeyCode::Char('P'))
-                {
+                if self.queue_drafts(
+                    draft.target.clone(),
+                    vec![draft.id],
+                    key == KeyCode::Char('P'),
+                ) {
                     self.action_cursor = index;
                 }
             }
@@ -976,7 +1084,11 @@ impl Reviews {
                             self.status = "Comment drafted locally · p Drafts / Pending".into();
                         }
                         InputKind::EditDraft(id) if !text.trim().is_empty() => {
-                            let draft = self.drafts.iter_mut().find(|draft| draft.id == *id).unwrap();
+                            let draft = self
+                                .drafts
+                                .iter_mut()
+                                .find(|draft| draft.id == *id)
+                                .unwrap();
                             draft.comment.body = std::mem::take(text);
                             if let Some(detail) = &mut self.detail {
                                 detail.invalidate();

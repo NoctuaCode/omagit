@@ -239,7 +239,10 @@ impl Pipelines {
             );
             self.draw_log(frame, area, colors);
         } else {
-            let title = if github {
+            let title = if in_pipelines && !self.scope.is_empty() {
+                let heading = if github { "Run jobs" } else { "Pipeline jobs" };
+                Cow::Owned(format!("{heading} · {}", safe_text(self.scope.as_bytes())))
+            } else if github {
                 pipeline.map_or(Cow::Borrowed("Run jobs"), |pipeline| {
                     let name = pipeline.name.as_deref().unwrap_or(&pipeline.reference);
                     Cow::Owned(format!(
@@ -248,11 +251,6 @@ impl Pipelines {
                         safe_text(name.as_bytes())
                     ))
                 })
-            } else if in_pipelines && !self.scope.is_empty() {
-                Cow::Owned(format!(
-                    "Pipeline jobs · {}",
-                    safe_text(self.scope.as_bytes())
-                ))
             } else if in_pipelines {
                 Cow::Borrowed("Pipeline jobs")
             } else {
@@ -322,9 +320,17 @@ impl Pipelines {
         }
         let lines: Vec<_> = trace
             .lines()
+            .enumerate()
             .skip(self.log_scroll)
             .take(height)
-            .map(|line| Line::raw(safe_text(line.as_bytes())))
+            .map(|(index, line)| {
+                let text = safe_text(line.as_bytes());
+                if self.log_match == Some(index) {
+                    Line::styled(text, Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    Line::raw(text)
+                }
+            })
             .collect();
         if self.log_column != 0 {
             let width = lines.iter().map(Line::width).max().unwrap_or(0);

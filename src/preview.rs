@@ -11,6 +11,7 @@ use ratatui::{
 use crate::{
     config::Settings,
     desktop::{Palette, mix},
+    ui::panel_search::PanelMatches,
     workspace::{Patch, path_label},
 };
 
@@ -189,6 +190,24 @@ impl Preview {
 
     pub fn hunk_count(&self) -> usize {
         self.hunks.len()
+    }
+
+    pub(crate) fn match_hunks<'a>(&'a self, matches: &mut PanelMatches<'a>, offset: usize) {
+        for (index, hunk) in self.hunks.iter().enumerate() {
+            let patch = &self.patches[hunk.patch];
+            let mut lines = patch.bytes[hunk.body.clone()].split(|&byte| byte == b'\n');
+            let header = String::from_utf8_lossy(lines.next().unwrap_or_default());
+            let label = Cow::Owned(format!("{} · {header}", path_label(&patch.path)));
+            let lines = lines.filter_map(|line| match line {
+                [b' ' | b'+' | b'-', text @ ..] => Some(String::from_utf8_lossy(text)),
+                _ => None,
+            });
+            matches.add_best(offset + index, std::iter::once(label).chain(lines));
+        }
+    }
+
+    pub(crate) fn hunk_line(&self, index: usize) -> usize {
+        self.visual_row(self.hunks[index].row)
     }
 
     /// First hunk starting at or below `scroll`, else the last one.

@@ -47,9 +47,21 @@ pub(crate) enum Action {
     Cancel,
 }
 
+impl Project {
+    pub(crate) fn ci_kind(&self) -> Kind {
+        match self.forge {
+            Forge::Gitlab => Kind::Gitlab,
+            Forge::Github => Kind::Github,
+        }
+    }
+}
+
 impl Client {
     pub(crate) fn discover(root: &Path) -> io::Result<Self> {
-        let project = Project::discover(root)?;
+        Self::for_project(Project::discover(root)?)
+    }
+
+    pub(crate) fn for_project(project: Project) -> io::Result<Self> {
         let endpoint = match project.forge {
             Forge::Gitlab => format!("projects/{}", encoded(&project.path)),
             Forge::Github => format!("{}/actions", project.github_repo()?),
@@ -65,10 +77,7 @@ impl Client {
     }
 
     pub(crate) fn kind(&self) -> Kind {
-        match self.project.forge {
-            Forge::Gitlab => Kind::Gitlab,
-            Forge::Github => Kind::Github,
-        }
+        self.project.ci_kind()
     }
 
     pub(crate) fn scope(&self) -> String {

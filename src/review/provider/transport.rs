@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{Seek, Write},
+    os::unix::ffi::OsStrExt,
 };
 
 use super::*;
@@ -13,6 +14,21 @@ const GITLAB_TOKENS: &[&str] = &[
     "OAUTH_TOKEN",
     "JOB_TOKEN",
 ];
+
+// Git appends the operation (`get`, `store`, or `erase`) to this fixed snippet.
+// https://git-scm.com/docs/gitcredentials#_custom_helpers
+const CLONE_HELPER: &str = r#"credential.helper=!f() {
+    protocol= host=
+    while IFS= read -r line && [ -n "$line" ]; do
+        case "$line" in
+            protocol=*) protocol=${line#protocol=} ;;
+            host=*) host=${line#host=} ;;
+        esac
+    done
+    if [ "$1" = get ] && [ "$protocol" = https ] && [ "$host" = "$OMAGIT_CLONE_HOST" ]; then
+        printf 'username=%s\npassword=%s\n\n' "$OMAGIT_CLONE_USER" "$OMAGIT_CLONE_TOKEN"
+    fi
+}; f"#;
 
 impl Server {
     pub(super) fn pin(&self, project: &str) -> io::Result<Self> {
@@ -96,6 +112,57 @@ impl Server {
                 gitlab_base,
             },
         })
+    }
+
+    pub(super) fn clone_repository(&self, project: &str, destination: &Path) -> io::Result<()> {
+        let secret = self.request_secret()?;
+        let username = match self.forge {
+            Forge::Github => "x-access-token",
+            Forge::Gitlab => "oauth2",
+        };
+        let url = format!("{}/{project}.git", self.https_base());
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_bytes().starts_with(b"GIT_")) {
+            command.env_remove(key);
+        }
+        let status = command
+            .current_dir("/")
+            // Ignore URL rewrites, credential stores, hooks, and other Git configuration.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSLKEYLOGFILE")
+            .env("OMAGIT_CLONE_HOST", &self.host)
+            .env("OMAGIT_CLONE_USER", username)
+            .env("OMAGIT_CLONE_TOKEN", secret)
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                CLONE_HELPER,
+                "-c",
+                "http.followRedirects=false",
+                "clone",
+                "--template=",
+                "--no-recurse-submodules",
+                "--",
+            ])
+            .arg(url)
+            .arg(destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| io::Error::new(error.kind(), "Could not start Git to clone."))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "Git could not clone the project. Check the selected profile's repository access, the connection, and the destination.",
+            ))
+        }
     }
 
     pub(super) fn api(
@@ -284,17 +351,21 @@ impl Server {
         if self.forge == Forge::Github && (host == "github.com" || host.ends_with(".ghe.com")) {
             return format!("https://api.{host}/{endpoint}");
         }
-        let base = match &self.auth {
-            Auth::Pinned {
-                gitlab_base: Some(base),
-                ..
-            } => std::borrow::Cow::Borrowed(base.as_str()),
-            _ => std::borrow::Cow::Owned(format!("https://{host}")),
-        };
+        let base = self.https_base();
         match (self.forge, endpoint) {
             (_, "graphql") => format!("{base}/api/graphql"),
             (Forge::Github, _) => format!("{base}/api/v3/{endpoint}"),
             (Forge::Gitlab, _) => format!("{base}/api/v4/{endpoint}"),
+        }
+    }
+
+    fn https_base(&self) -> std::borrow::Cow<'_, str> {
+        match &self.auth {
+            Auth::Pinned {
+                gitlab_base: Some(base),
+                ..
+            } => std::borrow::Cow::Borrowed(base.as_str()),
+            _ => std::borrow::Cow::Owned(format!("https://{}", self.host)),
         }
     }
 }

@@ -5,7 +5,7 @@ use std::{
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
-    sync::mpsc::Receiver,
+    sync::{Arc, mpsc::Receiver},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -25,12 +25,21 @@ use crate::{
     desktop::{self, Palette, Theme},
     pipeline::{self, Pipelines},
     preview::Preview,
-    review::{self, Reviews},
+    review::{
+        self, Project, Reviews,
+        pipeline_api::Kind as ForgeKind,
+        projects::{Choice as ProjectChoice, Projects},
+    },
     workspace::{
         self, Action, Branch, BranchSyncTarget, Change, CherryPick, CommitAction, CommitHead,
         Layer, Replay, ReplayState, Status, SyncAction, Workspace, path_label,
     },
 };
+
+pub(crate) mod panel_search;
+mod remote_branches;
+use panel_search::PanelSearch;
+use remote_branches::RemoteBranches;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
@@ -188,8 +197,25 @@ fn rank(name: &str, query: &str) -> Option<(u8, usize)> {
 }
 
 const DIRECT_BINDINGS: &[(&str, &str)] = &[
+    ("/", "Fuzzy-find in the focused panel"),
+    (
+        "0",
+        "Browse projects on configured servers or return to the local checkout",
+    ),
+    (
+        "Enter",
+        "Projects: open the selected server, toggle a group, or select a project",
+    ),
+    (
+        "c",
+        "Projects: clone the selected repository into a local directory",
+    ),
     ("1", "Show the Changes tab"),
-    ("2", "Show the Branches and commit graph tab"),
+    (
+        "2",
+        "Show local branch history or browse the selected project's remote branches",
+    ),
+    ("R", "Remote branches: refresh from the server"),
     ("j/k / ↑↓", "Select a branch to preview its commits"),
     ("PgDn / PgUp / Ctrl+D / Ctrl+U", "Scroll the commit graph"),
     (
@@ -710,6 +736,7 @@ enum Dialog {
     CommitPreview(CommitDialog),
     WhichKey,
     Keybinds(KeybindSearch),
+    PanelSearch(PanelSearch),
 }
 
 fn graph_line(raw: &[u8]) -> GraphRow {
@@ -746,19 +773,27 @@ fn graph_line(raw: &[u8]) -> GraphRow {
         }
     }
     let oid = fields.next().map(workspace::label);
+    let mut label = String::new();
     if let (Some(hash), Some(refs), Some(subject)) = (fields.next(), fields.next(), fields.next()) {
+        let refs = workspace::label(refs);
+        let subject = workspace::label(subject);
+        label.push_str(&subject);
+        label.push_str(&refs);
         line.push_span(Span::styled(workspace::label(hash), Color::Yellow));
         if !refs.is_empty() {
-            line.push_span(Span::styled(workspace::label(refs), Color::Cyan));
+            line.push_span(Span::styled(refs, Color::Cyan));
         }
         line.push_span(Span::raw(" "));
-        line.push_span(Span::raw(workspace::label(subject)));
+        line.push_span(Span::raw(subject));
         if let Some(metadata) = fields.next() {
-            line.push_span(Span::styled(workspace::label(metadata), Modifier::DIM));
+            let metadata = workspace::label(metadata);
+            label.push_str(&metadata);
+            line.push_span(Span::styled(metadata, Modifier::DIM));
         }
     }
     GraphRow {
         oid,
+        label,
         paragraph: Paragraph::new(line).wrap(Wrap { trim: false }),
         start: 0,
     }
@@ -766,15 +801,17 @@ fn graph_line(raw: &[u8]) -> GraphRow {
 
 struct GraphRow {
     oid: Option<String>,
+    label: String,
     paragraph: Paragraph<'static>,
     start: usize,
 }
 
 struct CommitDetails {
-    paragraph: Paragraph<'static>,
+    text: String,
     diff: Preview,
     scroll: usize,
     max_scroll: usize,
+    search_match: Option<usize>,
 }
 
 #[derive(Default)]
@@ -883,7 +920,11 @@ impl Picks {
 }
 
 struct App {
+    launch_directory: PathBuf,
     workspace: Option<Workspace>,
+    projects: Projects,
+    in_projects: bool,
+    remote_project: Option<Arc<Project>>,
     submodules: BTreeSet<PathBuf>,
     status: Status,
     directory: Directory,
@@ -893,6 +934,7 @@ struct App {
     marks: BTreeSet<Node>,
     preview: Option<(Node, Preview)>,
     history: Option<History>,
+    remote_branches: RemoteBranches,
     reviews: Reviews,
     in_reviews: bool,
     pipelines: Pipelines,
@@ -924,11 +966,19 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
     let mut dirty = true;
     let mut last_theme = Instant::now();
     loop {
-        dirty |= app.finish_sync();
         // Load the hovered preview only once queued keys are handled, so held j/k stays responsive.
         let queued_keys = event::poll(Duration::ZERO)?;
-        dirty |= app.reviews.tick(app.in_reviews && !queued_keys);
-        dirty |= app.pipelines.tick(app.in_pipelines && !queued_keys);
+        // Don't reorder search results between displaying them and handling a queued key.
+        if !queued_keys || !matches!(app.dialog, Some(Dialog::PanelSearch(_))) {
+            dirty |= app.finish_sync();
+            dirty |= app.projects.tick(app.in_projects && !queued_keys);
+            dirty |= app.reviews.tick(app.in_reviews && !queued_keys);
+            dirty |= app.pipelines.tick(app.in_pipelines && !queued_keys);
+            let active = app.showing_remote_branches() && !queued_keys;
+            dirty |= app
+                .remote_branches
+                .tick(app.remote_project.as_ref().filter(|_| active));
+        }
         if dirty && !queued_keys {
             app.sync_preview();
             terminal.draw(|frame| app.draw(frame))?;
@@ -936,7 +986,12 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
         }
         let period = Duration::from_millis(750);
         let wait = period.saturating_sub(last_theme.elapsed());
-        let wait = if app.sync.is_some() || app.reviews.busy() || app.pipelines.busy() {
+        let wait = if app.sync.is_some()
+            || app.projects.busy()
+            || app.reviews.busy()
+            || app.pipelines.busy()
+            || app.remote_branches.busy()
+        {
             wait.min(Duration::from_millis(50))
         } else {
             wait
@@ -977,7 +1032,11 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
 impl App {
     fn new(directory: &Path) -> Self {
         let mut app = Self {
+            launch_directory: directory.into(),
             workspace: Workspace::discover(directory),
+            projects: Projects::default(),
+            in_projects: false,
+            remote_project: None,
             submodules: BTreeSet::new(),
             status: Status::default(),
             directory: Directory::default(),
@@ -987,6 +1046,7 @@ impl App {
             marks: BTreeSet::new(),
             preview: None,
             history: None,
+            remote_branches: RemoteBranches::default(),
             reviews: Reviews::default(),
             in_reviews: false,
             pipelines: Pipelines::default(),
@@ -1010,6 +1070,38 @@ impl App {
                 .map(|workspace| workspace.root.as_path()),
         );
         app
+    }
+
+    fn select_project(&mut self, choice: ProjectChoice) {
+        if self.sync.is_some() || self.reviews.applying() || self.pipelines.applying() {
+            self.message = "Wait for the current operation before switching projects.".into();
+            return;
+        }
+        let project = match choice {
+            ProjectChoice::Local => {
+                self.pipelines.open(
+                    self.workspace
+                        .as_ref()
+                        .map(|workspace| workspace.root.as_path()),
+                );
+                None
+            }
+            ProjectChoice::Remote(project) => {
+                if let Err(error) = self.pipelines.open_remote(&project, &self.launch_directory) {
+                    self.message = format!("Could not select project: {error}");
+                    return;
+                }
+                Some(Arc::new(project))
+            }
+        };
+        self.reviews.select_remote(project.clone());
+        self.remote_project = project;
+        self.remote_branches = RemoteBranches::default();
+        self.message.clear();
+    }
+
+    fn showing_remote_branches(&self) -> bool {
+        self.remote_project.is_some() && !self.in_projects && !self.in_reviews && !self.in_pipelines
     }
 
     fn refresh(&mut self) {
@@ -1145,7 +1237,8 @@ impl App {
 
     /// Loads the focused branch or diff once queued input has been handled.
     fn sync_preview(&mut self) {
-        if self.in_reviews || self.in_pipelines {
+        if self.in_projects || self.in_reviews || self.in_pipelines || self.remote_project.is_some()
+        {
             return;
         }
         if let Some(history) = &mut self.history {
@@ -1165,6 +1258,7 @@ impl App {
                             .collect(),
                         Err(error) => vec![GraphRow {
                             oid: None,
+                            label: String::new(),
                             paragraph: Paragraph::new(format!("Could not load history: {error}"))
                                 .wrap(Wrap { trim: false }),
                             start: 0,
@@ -1248,16 +1342,18 @@ impl App {
             .unwrap_or_else(|error| (format!("Could not load commit: {error}"), Vec::new()));
         history.graph_focused = true;
         history.details = Some(CommitDetails {
-            paragraph: Paragraph::new(text).wrap(Wrap { trim: false }),
+            text,
             diff: Preview::new(patches),
             scroll: 0,
             max_scroll: 0,
+            search_match: None,
         });
     }
 
     fn scroll(&mut self, down: bool, amount: usize) {
         if let Some(history) = &mut self.history {
             if let Some(details) = &mut history.details {
+                details.search_match = None;
                 details.scroll = if down {
                     (details.scroll + amount).min(details.max_scroll)
                 } else {
@@ -1340,6 +1436,10 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.in_projects && self.dialog.is_none() {
+            self.projects.paste(text);
+            return;
+        }
         if self.in_pipelines && self.dialog.is_none() {
             self.pipelines.paste(text);
             return;
@@ -1376,6 +1476,7 @@ impl App {
                     .extend(text.trim().chars().filter(|ch| !ch.is_control()));
                 search.filter();
             }
+            Some(Dialog::PanelSearch(search)) => search.paste(text),
             _ => (),
         }
     }
@@ -2018,6 +2119,15 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        // A held search confirmation must not activate the underlying row.
+        if key.code == KeyCode::Enter && key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if self.in_projects && self.dialog.is_none() && self.projects.modal() {
+            self.projects
+                .key(key, &self.launch_directory, self.workspace.is_some());
+            return false;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.dialog.is_none()
                 && self
@@ -2033,7 +2143,10 @@ impl App {
                 }
                 return false;
             }
-            return self.sync.is_none() && !self.reviews.applying() && !self.pipelines.applying();
+            return self.sync.is_none()
+                && !self.projects.cloning()
+                && !self.reviews.applying()
+                && !self.pipelines.applying();
         }
         if self.in_pipelines && self.dialog.is_none() && self.pipelines.modal() {
             self.pipelines.key(key);
@@ -2056,29 +2169,66 @@ impl App {
             self.dialog = self.dialog_key(dialog, key);
             return false;
         }
-        if key.code == KeyCode::Char('q') && key.modifiers.is_empty() && self.pipelines.applying() {
+        if key.code == KeyCode::Char('/')
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            if !(self.in_reviews && self.reviews.applying()
+                || self.in_pipelines && self.pipelines.applying())
+            {
+                self.sync_preview();
+                self.dialog = Some(Dialog::PanelSearch(PanelSearch::default()));
+            }
             return false;
         }
-        if self.in_reviews
-            && !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('1' | '2' | '4')))
+        if key.code == KeyCode::Char('q')
+            && key.modifiers.is_empty()
+            && (self.projects.cloning() || self.reviews.applying() || self.pipelines.applying())
         {
+            return false;
+        }
+        let tab = key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('0'..='4'));
+        if self.in_projects && !tab {
+            match key.code {
+                KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
+                KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                }
+                _ => {
+                    if let Some(choice) =
+                        self.projects
+                            .key(key, &self.launch_directory, self.workspace.is_some())
+                    {
+                        self.select_project(choice);
+                    }
+                }
+            }
+            return false;
+        }
+        if self.in_reviews && (!tab || key.code == KeyCode::Char('3')) {
             if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
-                return self.sync.is_none() && !self.reviews.applying();
+                return self.sync.is_none();
             }
             self.reviews.key(key, self.sync.is_some());
             return false;
         }
-        if self.in_pipelines
-            && !(key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('1' | '2' | '3')))
-        {
+        if self.in_pipelines && (!tab || key.code == KeyCode::Char('4')) {
             match key.code {
-                KeyCode::Char('q') if key.modifiers.is_empty() => {
-                    return self.sync.is_none() && !self.reviews.applying();
-                }
+                KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
                 KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
                     self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
                 }
                 _ => self.pipelines.key(key),
+            }
+            return false;
+        }
+        if self.showing_remote_branches() && !tab {
+            match key.code {
+                KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
+                KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                }
+                _ => self.remote_branches.key(key),
             }
             return false;
         }
@@ -2107,8 +2257,29 @@ impl App {
         if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
             return false;
         }
-        if key.modifiers.is_empty() {
+        if tab {
+            if self.remote_project.is_some() && key.code == KeyCode::Char('1') {
+                self.message = if self.workspace.is_some() {
+                    "This tab needs a local checkout. Select Local checkout in Projects (0)."
+                } else {
+                    "This tab needs a local checkout. Clone the project and open Omagit there."
+                }
+                .into();
+                return false;
+            }
+            if self.in_projects {
+                self.message.clear();
+            }
+            self.in_projects = key.code == KeyCode::Char('0');
             match key.code {
+                KeyCode::Char('0') => {
+                    self.history = None;
+                    self.in_reviews = false;
+                    self.in_pipelines = false;
+                    self.message.clear();
+                    self.projects.open();
+                    return false;
+                }
                 KeyCode::Char('1') => {
                     self.in_reviews = false;
                     self.in_pipelines = false;
@@ -2118,7 +2289,9 @@ impl App {
                 KeyCode::Char('2') => {
                     self.in_reviews = false;
                     self.in_pipelines = false;
-                    if self.history.is_none() {
+                    if self.remote_project.is_some() {
+                        self.message.clear();
+                    } else if self.history.is_none() {
                         self.history = Some(History::default());
                         self.refresh_history();
                     }
@@ -2362,7 +2535,13 @@ impl App {
                     "Terminal transparency off".into()
                 };
             }
-            KeyCode::Char('y') if self.history.is_none() && !self.in_reviews && !self.in_pipelines => {
+            KeyCode::Char('y')
+                if self.history.is_none()
+                    && self.remote_project.is_none()
+                    && !self.in_projects
+                    && !self.in_reviews
+                    && !self.in_pipelines =>
+            {
                 if let (Some(row), Some(workspace)) = (self.rows.get(self.cursor), &self.workspace)
                 {
                     let path = match &row.node {
@@ -2377,10 +2556,19 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.message.clear();
-                if self.in_reviews {
+                if self.in_projects {
+                    self.projects.key(
+                        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE),
+                        &self.launch_directory,
+                        self.workspace.is_some(),
+                    );
+                } else if self.in_reviews {
                     self.reviews.refresh();
                 } else if self.in_pipelines {
-                    self.pipelines.key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+                    self.pipelines
+                        .key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+                } else if self.showing_remote_branches() {
+                    self.remote_branches.refresh();
                 } else {
                     self.refresh();
                 }
@@ -2409,9 +2597,12 @@ impl App {
         if let Dialog::CommitPreview(dialog) = dialog {
             return self.commit_dialog_key(dialog, key);
         }
+        if let Dialog::PanelSearch(search) = dialog {
+            return search.key(self, key);
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut dialog {
-            Dialog::CommitPreview(_) => unreachable!("handled above"),
+            Dialog::CommitPreview(_) | Dialog::PanelSearch(_) => unreachable!("handled above"),
             Dialog::WhichKey if key.kind == KeyEventKind::Press => return self.prefixed_key(key),
             Dialog::WhichKey => (),
             Dialog::Keybinds(search) => match key.code {
@@ -2646,22 +2837,41 @@ impl App {
             .fg(palette.foreground)
             .bg(palette.surface(self.settings.transparent));
         let border = base.fg(palette.muted);
+        let local = self.remote_project.is_none();
+        let remote_branches = self.showing_remote_branches();
+        let review_tab = match self.remote_project.as_deref().map(Project::ci_kind) {
+            Some(ForgeKind::Github) => " 3 PRs ",
+            Some(ForgeKind::Gitlab) => " 3 MRs ",
+            None => " 3 Reviews ",
+        };
         let tabs = [
+            (" 0 Projects ", self.in_projects, true),
             (
                 " 1 Changes ",
-                !self.in_reviews && !self.in_pipelines && self.history.is_none(),
+                !self.in_projects
+                    && !self.in_reviews
+                    && !self.in_pipelines
+                    && self.history.is_none()
+                    && !remote_branches,
+                local,
             ),
-            (" 2 Branches ", self.history.is_some()),
-            (" 3 Reviews ", self.in_reviews),
-            (self.pipelines.tab_title(), self.in_pipelines),
+            (
+                " 2 Branches ",
+                self.history.is_some() || remote_branches,
+                true,
+            ),
+            (review_tab, self.in_reviews, true),
+            (self.pipelines.tab_title(), self.in_pipelines, true),
         ];
-        let outer = Block::bordered()
+        let mut outer = Block::bordered()
             .style(base)
             .border_style(border)
             .title(Line::from(
                 std::iter::once(Span::styled(" Omagit ", base.fg(palette.accent)))
-                    .chain(tabs.into_iter().map(|(label, selected)| {
-                        let style = if selected {
+                    .chain(tabs.into_iter().map(|(label, selected, enabled)| {
+                        let style = if !enabled {
+                            border.add_modifier(Modifier::CROSSED_OUT)
+                        } else if selected {
                             base.fg(palette.background).bg(palette.accent)
                         } else {
                             border
@@ -2671,6 +2881,9 @@ impl App {
                     .collect::<Vec<_>>(),
             ))
             .title_bottom(self.bindings(area.width.saturating_sub(2), palette));
+        if area.width >= 76 {
+            outer = outer.title(Line::styled(" / Find ", border).alignment(Alignment::Right));
+        }
         let mut body = outer.inner(area);
         frame.render_widget(outer, area);
         let progress = self
@@ -2692,12 +2905,31 @@ impl App {
             .min(body.width);
         let left = Rect::new(body.x, body.y, left_width, body.height);
         let right = Rect::new(left.right(), body.y, body.width - left_width, body.height);
-        if self.in_pipelines {
+        if self.in_projects {
+            let local = self.workspace.as_ref().map(|_| self.project_name());
+            let remote = self.remote_project.as_deref().map(Project::scope_label);
+            let current = remote
+                .as_deref()
+                .or(local.as_deref())
+                .unwrap_or("No project selected");
+            self.projects.draw(
+                frame,
+                left,
+                right,
+                self.settings,
+                palette,
+                current,
+                local.as_deref(),
+            );
+        } else if self.in_pipelines {
             self.pipelines
                 .draw(frame, left, right, self.settings, palette);
         } else if self.in_reviews {
             self.reviews
                 .draw(frame, left, right, self.settings, palette);
+        } else if let Some(project) = &self.remote_project {
+            self.remote_branches
+                .draw(frame, left, right, project, base, palette);
         } else if self.history.is_some() {
             self.draw_history(frame, left, right, palette);
         } else {
@@ -2910,7 +3142,11 @@ impl App {
             return;
         }
         if let Some(details) = &mut history.details {
-            let metadata_rows = details.paragraph.line_count(inner.width);
+            let wrap = Wrap { trim: false };
+            let paragraph = Paragraph::new(details.text.as_str()).wrap(wrap);
+            let metadata_rows = paragraph.line_count(inner.width);
+            let mut matched_row = None;
+            let mut matched_hunk = None;
             let has_diff = details.diff.len() != 0;
             let panes_height = |area: Rect| {
                 let height = if area.height >= 2 && (self.settings.stacked || area.width == 1) {
@@ -2927,17 +3163,50 @@ impl App {
             } else {
                 details.max_scroll = metadata_rows.saturating_sub(history.height);
             }
+            if let Some(index) = details.search_match {
+                let text_lines = details.text.lines().count();
+                if index < text_lines {
+                    let rows = if index == 0 {
+                        0
+                    } else {
+                        let before = details
+                            .text
+                            .lines()
+                            .take(index)
+                            .map(Line::raw)
+                            .collect::<Vec<_>>();
+                        Paragraph::new(before).wrap(wrap).line_count(inner.width)
+                    };
+                    matched_row = Some(rows);
+                    details.scroll = rows;
+                } else {
+                    let hunk = index - text_lines;
+                    matched_hunk = Some(hunk);
+                    details.scroll = metadata_rows + details.diff.hunk_line(hunk);
+                }
+            }
             details.scroll = details.scroll.min(details.max_scroll);
             let metadata = metadata_rows
                 .saturating_sub(details.scroll)
                 .min(history.height) as u16;
             if metadata != 0 {
-                details.paragraph = std::mem::take(&mut details.paragraph)
-                    .scroll((details.scroll.min(usize::from(u16::MAX)) as u16, 0));
                 frame.render_widget(
-                    &details.paragraph,
+                    paragraph.scroll((details.scroll.min(usize::from(u16::MAX)) as u16, 0)),
                     Rect::new(inner.x, inner.y, inner.width, metadata),
                 );
+                if let Some(row) = matched_row
+                    && row - details.scroll < usize::from(metadata)
+                {
+                    frame.buffer_mut().set_style(
+                        Rect::new(
+                            inner.x,
+                            inner.y + (row - details.scroll) as u16,
+                            inner.width,
+                            1,
+                        ),
+                        Style::default().add_modifier(Modifier::REVERSED),
+                    );
+                }
             }
             let area = Rect::new(
                 inner.x,
@@ -2954,7 +3223,7 @@ impl App {
                 let scroll = scroll.min(details.diff.len().saturating_sub(panes_height(area)));
                 details
                     .diff
-                    .draw(frame, area, self.settings, scroll, None, palette);
+                    .draw(frame, area, self.settings, scroll, matched_hunk, palette);
             }
             return;
         }
@@ -3035,11 +3304,18 @@ impl App {
     }
 
     fn bindings(&self, width: u16, palette: Palette) -> Line<'static> {
+        if self.in_projects {
+            return self.projects.bindings();
+        }
         if self.in_pipelines {
             return self.pipelines.bindings(width, palette);
         }
         if self.in_reviews {
             return self.reviews.bindings(width, self.settings.prefix);
+        }
+        if self.showing_remote_branches() {
+            return Line::from(" ↑↓/jk Select branch · PgUp/PgDn Page · R Refresh ")
+                .alignment(Alignment::Center);
         }
         let active = Style::default().fg(palette.foreground);
         let muted = Style::default().fg(palette.muted);
@@ -3323,6 +3599,7 @@ impl App {
             Dialog::CommitPreview(dialog) => (dialog.title(), dialog.height()),
             Dialog::WhichKey => ("Which-Key", PREFIX_BINDINGS.len() as u16 + 2),
             Dialog::Keybinds(_) => ("Keybindings", 16),
+            Dialog::PanelSearch(_) => ("Find in panel", 16),
         };
         let top = if which_key {
             term.height.saturating_sub(requested_height + 1).max(1)
@@ -3357,6 +3634,7 @@ impl App {
             Dialog::Confirm { .. } => " Enter Confirm · Esc Cancel · ↑↓ Scroll ",
             Dialog::WhichKey => " Esc Cancel ",
             Dialog::Keybinds(_) => " ↑↓ Browse · Esc Close ",
+            Dialog::PanelSearch(_) => " ↑↓ Pick · Enter Jump · Esc Cancel ",
         };
         let title = if which_key {
             format!(
@@ -3375,6 +3653,7 @@ impl App {
         frame.render_widget(Clear, area);
         frame.render_widget(popup, area);
         match dialog {
+            Dialog::PanelSearch(search) => search.draw(self, frame, body, base, palette),
             Dialog::CommitPreview(dialog) => draw_commit_dialog(frame, dialog, body, base, palette),
             Dialog::WhichKey => {
                 let lines: Vec<_> = PREFIX_BINDINGS

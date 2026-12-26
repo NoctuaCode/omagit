@@ -15,7 +15,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     desktop::{self, Palette},
-    review::pipeline_api::{Action, Artifact, Client, Job, Kind, Pipeline},
+    review::{
+        Project,
+        pipeline_api::{Action, Artifact, Client, Job, Kind, Pipeline},
+    },
+    ui::panel_search::PanelMatches,
 };
 
 mod view;
@@ -76,6 +80,7 @@ enum Reply {
 #[derive(Default)]
 pub(crate) struct Pipelines {
     root: Option<PathBuf>,
+    remote: Option<Client>,
     client: Option<Client>,
     discovered: Option<Client>,
     discover_needed: bool,
@@ -96,6 +101,7 @@ pub(crate) struct Pipelines {
     trace_error: Option<String>,
     log_scroll: usize,
     log_column: usize,
+    log_match: Option<usize>,
     status: String,
     job_error: Option<String>,
     pending: Option<JoinHandle<Reply>>,
@@ -107,7 +113,7 @@ pub(crate) struct Pipelines {
 
 impl Pipelines {
     pub(crate) fn open(&mut self, root: Option<&Path>) {
-        if self.root.as_deref() != root {
+        if self.root.as_deref() != root || self.remote.is_some() {
             *self = Self {
                 root: root.map(Path::to_path_buf),
                 ..Self::default()
@@ -117,6 +123,19 @@ impl Pipelines {
         if root.is_none() {
             self.status = "Open a hosted repository to view its CI runs.".into();
         }
+    }
+
+    pub(crate) fn open_remote(&mut self, project: &Project, directory: &Path) -> io::Result<()> {
+        let client = Client::for_project(project.clone())?;
+        *self = Self {
+            root: Some(directory.into()),
+            kind: client.kind(),
+            scope: client.scope(),
+            discovered: Some(client.clone()),
+            remote: Some(client),
+            ..Self::default()
+        };
+        Ok(())
     }
 
     pub(crate) fn tab_title(&self) -> &'static str {
@@ -209,6 +228,7 @@ impl Pipelines {
         self.trace_error = None;
         self.log_scroll = 0;
         self.log_column = 0;
+        self.log_match = None;
     }
 
     fn clear_jobs(&mut self) {
@@ -421,8 +441,14 @@ impl Pipelines {
             KeyCode::Right if self.focus == Focus::Log => {
                 self.log_column = self.log_column.saturating_add(8)
             }
-            KeyCode::Home if self.focus == Focus::Log => self.log_scroll = 0,
-            KeyCode::End if self.focus == Focus::Log => self.log_scroll = usize::MAX,
+            KeyCode::Home if self.focus == Focus::Log => {
+                self.log_scroll = 0;
+                self.log_match = None;
+            }
+            KeyCode::End if self.focus == Focus::Log => {
+                self.log_scroll = usize::MAX;
+                self.log_match = None;
+            }
             KeyCode::Esc => match self.focus {
                 Focus::Pipelines => (),
                 Focus::Jobs => {
@@ -462,7 +488,11 @@ impl Pipelines {
                 } else if self.root.is_some() {
                     self.focus = Focus::Pipelines;
                     self.clear_jobs();
-                    self.discover_needed = true;
+                    if let Some(remote) = &self.remote {
+                        self.discovered = Some(remote.clone());
+                    } else {
+                        self.discover_needed = true;
+                    }
                 } else {
                     self.open(None);
                 }
@@ -511,30 +541,92 @@ impl Pipelines {
                 index.saturating_sub(amount)
             }
         };
+        let index = match self.focus {
+            Focus::Pipelines => {
+                step(self.pipeline_cursor).min(self.pipelines.len().saturating_sub(1))
+            }
+            Focus::Jobs => step(self.job_cursor).min(self.jobs.len().saturating_sub(1)),
+            Focus::Artifacts => {
+                step(self.artifact_cursor).min(self.artifacts().len().saturating_sub(1))
+            }
+            Focus::Log => {
+                self.log_match = None;
+                self.log_scroll = step(self.log_scroll);
+                return;
+            }
+        };
+        self.jump_to_match(index);
+    }
+
+    pub(crate) fn panel_matches<'a>(&'a self, matches: &mut PanelMatches<'a>) -> &'static str {
         match self.focus {
             Focus::Pipelines => {
-                let next = step(self.pipeline_cursor).min(self.pipelines.len().saturating_sub(1));
-                if next != self.pipeline_cursor {
-                    self.pipeline_cursor = next;
-                    self.status.clear();
-                    self.clear_jobs();
+                for (index, run) in self.pipelines.iter().enumerate() {
+                    let name = run.name.as_deref();
+                    let (suffix, reference) = if name.is_some() {
+                        (" · ", run.reference.as_str())
+                    } else {
+                        ("", "")
+                    };
+                    matches.add(
+                        index,
+                        format!(
+                            "{} · #{} · {}{suffix}{reference}",
+                            name.unwrap_or(&run.reference),
+                            run.id,
+                            run.status,
+                        ),
+                    );
+                }
+                if self.kind == Kind::Github {
+                    "Workflow runs"
+                } else {
+                    "Pipelines"
                 }
             }
             Focus::Jobs => {
-                let next = step(self.job_cursor).min(self.jobs.len().saturating_sub(1));
-                if next != self.job_cursor {
-                    self.job_cursor = next;
-                    self.artifact_cursor = 0;
-                    self.status.clear();
-                    self.variables.clear();
-                    self.clear_trace();
+                for (index, job) in self.jobs.iter().enumerate() {
+                    matches.add(index, format!("{} · {}", job.name, job.status));
                 }
+                "Jobs"
             }
-            Focus::Log => self.log_scroll = step(self.log_scroll),
             Focus::Artifacts => {
-                self.artifact_cursor =
-                    step(self.artifact_cursor).min(self.artifacts().len().saturating_sub(1));
+                for (index, artifact) in self.artifacts().iter().enumerate() {
+                    matches.add(index, artifact.filename.as_str());
+                }
+                "Artifacts"
             }
+            Focus::Log => {
+                if let Some(trace) = &self.trace {
+                    for (index, line) in trace.lines().enumerate() {
+                        matches.add(index, line);
+                    }
+                }
+                "Job log"
+            }
+        }
+    }
+
+    pub(crate) fn jump_to_match(&mut self, index: usize) {
+        match self.focus {
+            Focus::Pipelines if index != self.pipeline_cursor => {
+                self.pipeline_cursor = index;
+                self.status.clear();
+                self.clear_jobs();
+            }
+            Focus::Jobs if index != self.job_cursor => {
+                self.job_cursor = index;
+                self.artifact_cursor = 0;
+                self.status.clear();
+                self.variables.clear();
+                self.clear_trace();
+            }
+            Focus::Artifacts => self.artifact_cursor = index,
+            Focus::Log => {
+                self.log_scroll = index;
+                self.log_match = Some(index);
+            }
+            _ => (),
         }
     }
 
@@ -779,6 +871,58 @@ fn clean_trace(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_search_targets_only_the_focused_ci_panel() {
+        let run = |id, name: &str| Pipeline {
+            id,
+            name: Some(name.into()),
+            reference: "main".into(),
+            status: "success".into(),
+        };
+        let job = |id, name: &str| Job {
+            id,
+            name: name.into(),
+            status: "success".into(),
+            artifacts: Vec::new(),
+        };
+        let artifact = |name: &str| Artifact {
+            filename: name.into(),
+            kind: "archive",
+            github_id: Some(7),
+        };
+        let mut tab = Pipelines {
+            kind: Kind::Github,
+            pipelines: vec![run(1, "Build"), run(2, "Release package")],
+            ..Pipelines::default()
+        };
+        let target = |tab: &Pipelines, query| {
+            let mut matches = PanelMatches::new(query);
+            tab.panel_matches(&mut matches);
+            matches.target(0)
+        };
+        tab.jump_to_match(target(&tab, "rls pkg").unwrap());
+        assert!(tab.focus == Focus::Pipelines && tab.selected_pipeline() == Some(2));
+
+        tab.focus = Focus::Jobs;
+        tab.jobs = vec![job(1, "Lint"), job(2, "Publish package")];
+        tab.trace = Some("stale trace".into());
+        assert_eq!(target(&tab, "rls pkg"), None);
+        tab.jump_to_match(target(&tab, "pbl pkg").unwrap());
+        assert!(tab.focus == Focus::Jobs && tab.selected_job().unwrap().id == 2);
+        assert!(tab.trace.is_none());
+
+        tab.focus = Focus::Artifacts;
+        tab.run_artifacts = vec![artifact("notes.txt"), artifact("release.tar")];
+        tab.jump_to_match(target(&tab, "rls.tar").unwrap());
+        assert!(tab.focus == Focus::Artifacts && tab.artifact_cursor == 1);
+        assert!(!tab.busy() && !tab.modal());
+
+        tab.focus = Focus::Log;
+        tab.trace = Some("Starting job\nPublishing archive\nFinished successfully".into());
+        tab.jump_to_match(target(&tab, "pbsh arch").unwrap());
+        assert!(tab.focus == Focus::Log && tab.log_scroll == 1 && tab.log_match == Some(1));
+    }
 
     #[test]
     fn pipeline_job_navigation_never_reuses_another_jobs_logs_or_variables() {

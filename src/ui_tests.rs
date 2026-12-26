@@ -185,6 +185,141 @@ fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
     assert!(!app.settings.transparent);
 }
 
+fn find(app: &mut App, query: &str) {
+    key(app, KeyCode::Char('/'));
+    app.paste(query);
+}
+
+#[test]
+fn panel_search_moves_the_changes_cursor_without_opening_or_staging() {
+    let fixture = Fixture::new();
+    let original = (1..=30).map(|n| format!("line {n}\n")).collect::<String>();
+    fixture.write("earlier.txt", "earlier\n");
+    fixture.write("target-file.txt", &original);
+    fixture.commit_base();
+    fixture.write("earlier.txt", "uncommitted\n");
+    fixture.write(
+        "target-file.txt",
+        &original
+            .replace("line 1\n", "first edit\n")
+            .replace("line 30\n", "searchable final edit\n"),
+    );
+    let mut app = App::new(&fixture.repo);
+
+    find(&mut app, "TgFl");
+    assert!(screen(&mut app).contains("› target-file.txt"));
+    assert!(matches!(app.rows[app.cursor].node, super::Node::Project));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.rows[app.cursor].node, super::Node::File(path) if path == Path::new("target-file.txt"))
+    );
+
+    find(&mut app, "earlier");
+    key(&mut app, KeyCode::Esc);
+    assert!(
+        matches!(&app.rows[app.cursor].node, super::Node::File(path) if path == Path::new("target-file.txt"))
+    );
+    key(&mut app, KeyCode::Tab);
+    assert!(app.in_preview);
+    find(&mut app, "srchble fnl");
+    assert!(screen(&mut app).contains("› searchable final edit"));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.in_preview && app.hunk == 1);
+    assert!(app.dialog.is_none());
+    assert_eq!(fixture.git(&["diff", "--cached", "--name-only"]), "");
+
+    find(&mut app, "earlier");
+    assert!(screen(&mut app).contains("No matches"));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.in_preview && app.hunk == 1 && app.dialog.is_some());
+}
+
+#[test]
+fn panel_search_jumps_within_branches_graph_details_and_picks() {
+    let fixture = Fixture::new();
+    fixture.write("base", "original text\n");
+    fixture.commit("navigation root");
+    let oid = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.git(&["branch", "topic/alpha"]);
+    fixture.git(&["branch", "topic/alpine"]);
+    fixture.write("base", "updated text\n");
+    fixture.commit("second revision");
+    let checkout = fixture.git(&["branch", "--show-current"]);
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('2'));
+
+    find(&mut app, "tpa");
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    let history = app.history.as_ref().unwrap();
+    assert_eq!(history.branches[history.cursor].name, "topic/alpine");
+    assert!(!history.graph_focused);
+    assert_eq!(fixture.git(&["branch", "--show-current"]), checkout);
+    key(&mut app, KeyCode::Enter);
+
+    find(&mut app, "nvg rt");
+    assert!(screen(&mut app).contains("› navigation root"));
+    key(&mut app, KeyCode::Enter);
+    app.key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        super::KeyEventKind::Repeat,
+    ));
+    let history = app.history.as_ref().unwrap();
+    assert_eq!(
+        history.graph[history.active_commit().unwrap()]
+            .oid
+            .as_deref(),
+        Some(oid.as_str())
+    );
+    assert!(history.details.is_none());
+    assert!(app.picks.entries.is_empty());
+
+    key(&mut app, KeyCode::Enter); // A fresh Enter still opens details.
+    find(&mut app, "orignl txt");
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("original text"));
+    assert!(app.history.as_ref().unwrap().details.is_some());
+    key(&mut app, KeyCode::Esc);
+    app.add_pick("1".repeat(40), None, "First pick".into());
+    app.add_pick(oid, None, "Navigation root".into());
+    key(&mut app, KeyCode::Tab);
+    find(&mut app, "nvg rt");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.history.as_ref().unwrap().picks_focused);
+    assert_eq!(
+        app.picks.entries[app.picks.cursor].subject,
+        "Navigation root"
+    );
+    assert!(app.picks.pending.is_none() && app.picks.entries.len() == 2);
+}
+
+#[test]
+fn panel_search_is_available_in_projects_reviews_and_pipelines() {
+    let fixture = Fixture::new();
+    let mut app = App::new(&fixture.repo);
+    key(&mut app, KeyCode::Char('0'));
+    find(&mut app, "lcl chkt");
+    assert!(screen(&mut app).contains("› Local checkout"));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.in_projects && app.dialog.is_none());
+    key(&mut app, KeyCode::Tab);
+    find(&mut app, "lcl chkt");
+    assert!(screen(&mut app).contains("No matches"));
+    key(&mut app, KeyCode::Esc);
+
+    for (tab, panel) in [('3', "Review servers"), ('4', "Pipelines")] {
+        key(&mut app, KeyCode::Char(tab));
+        find(&mut app, "qq");
+        let rendered = screen(&mut app);
+        assert!(
+            rendered.contains(&format!("{panel} / qq")) && rendered.contains("No matches"),
+            "{rendered}"
+        );
+        key(&mut app, KeyCode::Esc);
+    }
+}
+
 #[test]
 fn pipeline_tab_can_open_and_return_to_other_tabs_without_a_workspace() {
     let fixture = Fixture::new();
@@ -202,6 +337,81 @@ fn pipeline_tab_can_open_and_return_to_other_tabs_without_a_workspace() {
     assert!(screen(&mut app).contains("Open a hosted repository"));
     key(&mut app, KeyCode::Char('1'));
     assert!(!screen(&mut app).contains("Open a hosted repository"));
+}
+
+#[test]
+fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
+    let local = Fixture::new();
+    local.write("local-only.txt", "uncommitted work");
+    let remote = Fixture::new();
+    remote.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.example/team/widget",
+    ]);
+    remote.git(&["config", "omagit.reviewProvider", "github"]);
+    let mut app = App::new(&local.repo);
+
+    key(&mut app, KeyCode::Char('0'));
+    app.select_project(super::ProjectChoice::Remote(
+        super::Project::discover(&remote.repo).unwrap(),
+    ));
+    let projects = screen(&mut app);
+    assert!(projects.contains("github.example/team/widget"));
+    assert!(projects.contains("3 PRs") && projects.contains("4 Actions"));
+
+    key(&mut app, KeyCode::Char('3'));
+    assert!(screen(&mut app).contains("github.example/team/widget"));
+    key(&mut app, KeyCode::Char('1'));
+    let reviews = screen(&mut app);
+    assert!(reviews.contains("github.example/team/widget"));
+    assert!(reviews.contains("This tab needs a local checkout"));
+    assert!(!reviews.contains("local-only.txt"));
+
+    key(&mut app, KeyCode::Char('2'));
+    let branches = screen(&mut app);
+    assert!(branches.contains("Remote branches"));
+    assert!(branches.contains("github.example/team/widget"));
+    assert!(!branches.contains("This tab needs a local checkout"));
+    assert!(!branches.contains("Commit graph"));
+    app.remote_branches = super::RemoteBranches::fixture();
+    find(&mut app, "rls/nxt");
+    assert!(screen(&mut app).contains("› release/next"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("│release/next"));
+    assert!(app.showing_remote_branches() && app.dialog.is_none());
+    key(&mut app, KeyCode::Char('4'));
+    let actions = screen(&mut app);
+    assert!(actions.contains("Workflow runs") && actions.contains("github.example/team/widget"));
+
+    remote.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://gitlab.example/team/subgroup/other",
+    ]);
+    remote.git(&["config", "omagit.reviewProvider", "gitlab"]);
+    key(&mut app, KeyCode::Char('0'));
+    app.select_project(super::ProjectChoice::Remote(
+        super::Project::discover(&remote.repo).unwrap(),
+    ));
+    key(&mut app, KeyCode::Char('3'));
+    let reviews = screen(&mut app);
+    assert!(reviews.contains("3 MRs") && reviews.contains("4 Pipelines"));
+    assert!(reviews.contains("gitlab.example/team/subgroup/other"));
+    assert!(!reviews.contains("github.example/team/widget"));
+    key(&mut app, KeyCode::Char('R'));
+    assert!(screen(&mut app).contains("gitlab.example/team/subgroup/other"));
+
+    key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('1'));
+    assert!(screen(&mut app).contains("local-only.txt"));
+    assert_eq!(
+        fs::read_to_string(local.repo.join("local-only.txt")).unwrap(),
+        "uncommitted work"
+    );
 }
 
 #[test]

@@ -152,6 +152,12 @@ pub(super) struct Repository {
     pub count: Option<u64>,
 }
 
+pub(crate) struct RemoteBranch {
+    pub(crate) name: String,
+    pub(crate) tip: String,
+    pub(crate) protected: Option<bool>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Auth {
     Cli,
@@ -166,7 +172,7 @@ enum Auth {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Server {
+pub(crate) struct Server {
     host: String,
     forge: Forge,
     auth: Auth,
@@ -180,7 +186,7 @@ struct Local {
 }
 
 #[derive(Clone)]
-pub(super) struct Project {
+pub(crate) struct Project {
     server: Server,
     path: String,
     local: Option<Arc<Local>>,
@@ -246,6 +252,11 @@ impl Project {
         {
             path = stripped.into();
         }
+        if !server.forge.valid_project_path(&path) {
+            return Err(io::Error::other(
+                "The review remote must point to a hosted GitHub or GitLab project.",
+            ));
+        }
         Ok(Self {
             server,
             path,
@@ -256,6 +267,22 @@ impl Project {
                 web_remote,
             })),
         })
+    }
+
+    pub(crate) fn clone_into(&self, destination: &Path) -> io::Result<()> {
+        match destination.symlink_metadata() {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "The clone destination already exists.",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.server
+            .pin(&self.path)?
+            .clone_repository(&self.path, destination)
     }
 
     pub fn identity(&self) -> String {
@@ -280,7 +307,7 @@ impl Project {
         .project(path, None)
     }
 
-    pub fn account(&self) -> io::Result<Account> {
+    pub(super) fn account(&self) -> io::Result<Account> {
         let user = self.api("user", "GET", None)?;
         let id = number(&user, "id")?;
         let name = match self.forge {
@@ -301,7 +328,7 @@ impl Project {
         })
     }
 
-    pub fn validate_request(&self, request: &Request) -> io::Result<()> {
+    pub(super) fn validate_request(&self, request: &Request) -> io::Result<()> {
         let current = match self.forge {
             Forge::Github => self.github_identity(request.number)?,
             Forge::Gitlab => self.gitlab_identity(request.number)?,
@@ -321,21 +348,60 @@ impl Project {
         }
     }
 
-    pub fn list(&self, filter: Filter) -> io::Result<Vec<Summary>> {
+    pub(crate) fn remote_branches(&self) -> io::Result<Vec<RemoteBranch>> {
+        let project = self.pinned()?;
+        let (endpoint, tip_field) = match project.forge {
+            // https://docs.github.com/en/rest/branches/branches#list-branches
+            Forge::Github => (format!("{}/branches", project.github_repo()?), "sha"),
+            // https://docs.gitlab.com/api/branches/#list-repository-branches
+            Forge::Gitlab => (
+                format!("projects/{}/repository/branches", encoded(&project.path)),
+                "id",
+            ),
+        };
+        let mut branches = project
+            .pages(&endpoint)?
+            .iter()
+            .map(|branch| {
+                let required = |value: &Value, field: &str| {
+                    value[field]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("Branch response is missing {field}."),
+                            )
+                        })
+                };
+                Ok(RemoteBranch {
+                    name: required(branch, "name")?,
+                    tip: required(&branch["commit"], tip_field)?,
+                    protected: branch["protected"].as_bool(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        branches.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        branches.dedup_by(|a, b| a.name == b.name);
+        Ok(branches)
+    }
+
+    pub(super) fn list(&self, filter: Filter) -> io::Result<Vec<Summary>> {
         match self.forge {
             Forge::Github => self.github_list(filter),
             Forge::Gitlab => self.gitlab_list(filter),
         }
     }
 
-    pub fn details(&self, number: u64) -> io::Result<Details> {
+    pub(super) fn details(&self, number: u64) -> io::Result<Details> {
         match self.forge {
             Forge::Github => self.github_details(number),
             Forge::Gitlab => self.gitlab_details(number),
         }
     }
 
-    pub fn apply(&self, request: &Request, action: &Mutation) -> io::Result<()> {
+    pub(super) fn apply(&self, request: &Request, action: &Mutation) -> io::Result<()> {
         match self.forge {
             Forge::Github => self.github_apply(request, action),
             Forge::Gitlab => self.gitlab_apply(request, action),
@@ -353,14 +419,14 @@ impl Project {
         matches!(self.forge, Forge::Gitlab)
     }
 
-    pub fn check_inline_revision(&self, request: &Request) -> io::Result<()> {
+    pub(super) fn check_inline_revision(&self, request: &Request) -> io::Result<()> {
         match self.forge {
             Forge::Github => self.github_check_inline_revision(request),
             Forge::Gitlab => self.gitlab_check_inline_revision(request),
         }
     }
 
-    pub fn worktree_path(&self, request: &Request) -> Option<PathBuf> {
+    pub(super) fn worktree_path(&self, request: &Request) -> Option<PathBuf> {
         let prefix = match self.forge {
             Forge::Github => "pr",
             Forge::Gitlab => "mr",
@@ -374,7 +440,7 @@ impl Project {
         )
     }
 
-    pub fn worktree(&self, request: &Request) -> io::Result<()> {
+    pub(super) fn worktree(&self, request: &Request) -> io::Result<()> {
         let local = self.local.as_ref().ok_or_else(|| {
             io::Error::other("Open a checkout of this repository to create a review worktree.")
         })?;
@@ -465,15 +531,18 @@ impl Server {
         }
     }
 
-    pub fn catalog(
+    pub(super) fn catalog(
         &self,
-        filter: Filter,
+        filter: Option<Filter>,
         mut publish: impl FnMut(Vec<Repository>) -> bool,
     ) -> io::Result<()> {
         let pinned = self.pin("omagit/catalog")?;
         let mut publish_page = |repositories: Vec<Repository>| {
             // Provider paths are later interpolated into API endpoint segments.
-            if repositories.iter().any(|repo| !valid_path(&repo.path)) {
+            if repositories
+                .iter()
+                .any(|repo| !self.forge.valid_project_path(&repo.path))
+            {
                 return Err(io::Error::other(
                     "Provider returned an invalid repository path.",
                 ));
@@ -488,6 +557,10 @@ impl Server {
 }
 
 impl Forge {
+    fn valid_project_path(self, path: &str) -> bool {
+        valid_path(path) && (self == Self::Gitlab || path.split('/').count() == 2)
+    }
+
     fn cli(self) -> &'static str {
         match self {
             Self::Github => "gh",
@@ -665,6 +738,22 @@ fn number(value: &Value, key: &str) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_project_paths_cannot_use_nested_namespaces() {
+        assert!(Forge::Github.valid_project_path("owner/repo"));
+        assert!(!Forge::Github.valid_project_path("group/sub/repo"));
+        assert!(Forge::Gitlab.valid_project_path("group/sub/repo"));
+        assert!(!Forge::Gitlab.valid_project_path("group/../repo"));
+    }
+
+    #[test]
+    fn clone_rejects_an_existing_destination_before_authentication() {
+        let error = Project::fixture("owner/repo")
+            .clone_into(Path::new("/"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
 
     #[test]
     fn review_remotes_keep_subgroups_and_ignore_credentials() {

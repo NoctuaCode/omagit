@@ -17,6 +17,7 @@ use crate::{
     config::Settings,
     desktop::Palette,
     preview::{ReviewLine, ReviewPatch, ReviewRow, safe_text, wrapped},
+    ui::panel_search::PanelMatches,
     workspace::path_label,
 };
 
@@ -96,6 +97,16 @@ impl DetailView {
             if page { self.height.max(1) } else { 1 },
             self.lines.len(),
         );
+    }
+
+    pub(super) fn panel_matches<'a>(&'a self, matches: &mut PanelMatches<'a>) {
+        for (index, row) in self.lines.iter().enumerate() {
+            matches.add_spans(index, &row.spans);
+        }
+    }
+
+    pub(super) fn jump_to_match(&mut self, index: usize) {
+        self.cursor = index;
     }
 
     pub(super) fn thread(&self) -> Option<&Thread> {
@@ -196,7 +207,11 @@ impl DetailView {
             ("Last updated", request.updated_at.as_str()),
             ("Status", request.status.label(request.draft)),
         ] {
-            let value = if value.is_empty() { "Not reported" } else { value };
+            let value = if value.is_empty() {
+                "Not reported"
+            } else {
+                value
+            };
             page.text(&format!("{label}: {value}"), colors.base, Target::Text);
         }
         page.heading("Description");
@@ -884,7 +899,11 @@ impl Reviews {
         let focused = self.focus == Focus::Actions;
         let panel = Block::new()
             .borders(Borders::TOP)
-            .border_style(if focused { colors.heading } else { colors.muted })
+            .border_style(if focused {
+                colors.heading
+            } else {
+                colors.muted
+            })
             .title(format!(
                 " Drafts {} / Pending {} ",
                 self.drafts.len(),
@@ -903,25 +922,13 @@ impl Reviews {
         let height = usize::from(inner.height);
         self.action_top = reveal(self.action_top, self.action_cursor, height, count);
         for index in self.action_top..(self.action_top + height).min(count) {
-            let (kind, target, text) = if let Some(entry) = self.queue.get(index) {
-                (
-                    entry.kind.label(),
-                    &entry.target,
-                    entry.target.request.title.as_str(),
-                )
-            } else {
-                let draft = &self.drafts[index - self.queue.len()];
-                ("Draft", &draft.target, draft.comment.body.trim_start())
-            };
-            let snippet = text.lines().next().unwrap_or_default();
-            let label = format!(
-                "{kind} {}{} · {}",
-                target.project.marker(),
-                target.request.number,
-                safe_text(snippet.as_bytes()),
-            );
+            let label = self.action_label(index);
             let style = if index == self.action_cursor {
-                if focused { colors.selected } else { colors.heading }
+                if focused {
+                    colors.selected
+                } else {
+                    colors.heading
+                }
             } else {
                 colors.base
             };
@@ -1187,7 +1194,9 @@ impl Reviews {
             .title(safe_text(title.as_bytes()).into_owned())
             .title_bottom(help);
         let inner = panel.inner(rect);
-        let paragraph = Paragraph::new(lines).style(colors.base).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(lines)
+            .style(colors.base)
+            .wrap(Wrap { trim: false });
         let max = paragraph
             .line_count(inner.width)
             .saturating_sub(usize::from(inner.height));

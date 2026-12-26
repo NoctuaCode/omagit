@@ -8,7 +8,7 @@ use super::*;
 // The owner-affiliation default excludes organization membership.
 // https://docs.github.com/en/graphql/reference/users#object-user
 const REPOSITORIES: &str = r#"
-query ReviewRepositories($cursor: String, $states: [PullRequestState!]!) {
+query ReviewRepositories($cursor: String, $states: [PullRequestState!]!, $withCounts: Boolean!) {
   viewer {
     repositories(first: 100, after: $cursor,
       affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
@@ -16,7 +16,7 @@ query ReviewRepositories($cursor: String, $states: [PullRequestState!]!) {
       orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
         nameWithOwner
-        pullRequests(first: 1, states: $states) { totalCount }
+        pullRequests(first: 1, states: $states) @include(if: $withCounts) { totalCount }
       }
       pageInfo { hasNextPage endCursor }
     }
@@ -27,22 +27,28 @@ query ReviewRepositories($cursor: String, $states: [PullRequestState!]!) {
 impl Server {
     pub(super) fn github_catalog(
         &self,
-        filter: Filter,
+        filter: Option<Filter>,
         publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let state = match filter {
+        let state = filter.map(|filter| match filter {
             Filter::Open => "OPEN",
             Filter::Closed => "CLOSED",
             Filter::Merged => "MERGED",
-        };
+        });
+        let with_counts = state.is_some();
         scan_repositories(
+            with_counts,
             |cursor| {
                 self.api(
                     "graphql",
                     "POST",
                     Some(json!({
                         "query": REPOSITORIES,
-                        "variables": { "cursor": cursor, "states": [state] },
+                        "variables": {
+                            "cursor": cursor,
+                            "states": state.as_slice(),
+                            "withCounts": with_counts,
+                        },
                     })),
                 )
             },
@@ -52,6 +58,7 @@ impl Server {
 }
 
 fn scan_repositories(
+    with_counts: bool,
     mut fetch: impl FnMut(Option<&str>) -> io::Result<Value>,
     mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
 ) -> io::Result<()> {
@@ -63,18 +70,24 @@ fn scan_repositories(
         let mut repositories = Vec::new();
         for node in github_array(connection, "nodes")? {
             let path = github_string(node, "nameWithOwner")?;
-            let count = node["pullRequests"]["totalCount"].as_u64().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "GitHub response has an invalid pull request count.",
-                )
-            })?;
-            if count > 0 {
-                repositories.push(Repository {
-                    path: path.to_owned(),
-                    count: Some(count),
-                });
-            }
+            let count = if with_counts {
+                let count = node["pullRequests"]["totalCount"].as_u64().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GitHub response has an invalid pull request count.",
+                    )
+                })?;
+                if count == 0 {
+                    continue;
+                }
+                Some(count)
+            } else {
+                None
+            };
+            repositories.push(Repository {
+                path: path.to_owned(),
+                count,
+            });
         }
 
         let page_info = &connection["pageInfo"];
@@ -119,9 +132,37 @@ mod tests {
     }
 
     #[test]
+    fn github_catalog_pages_through_projects_without_request_counts() {
+        let mut paths = Vec::new();
+        scan_repositories(
+            false,
+            |cursor| {
+                Ok(match cursor {
+                    None => page(
+                        json!([{ "nameWithOwner": "account/no-requests" }]),
+                        Some("next"),
+                    ),
+                    Some("next") => page(json!([{ "nameWithOwner": "team/private" }]), None),
+                    Some(_) => panic!("unexpected cursor"),
+                })
+            },
+            |page| {
+                assert_eq!(page.len(), 1);
+                let row = page.into_iter().next().unwrap();
+                assert_eq!(row.count, None);
+                paths.push(row.path);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, ["account/no-requests", "team/private"]);
+    }
+
+    #[test]
     fn github_catalog_keeps_exact_counts_after_a_page_without_matches() {
         let mut repositories = Vec::new();
         scan_repositories(
+            true,
             |cursor| {
                 Ok(match cursor {
                     None => page(
@@ -158,6 +199,7 @@ mod tests {
     fn github_catalog_rejects_a_cursor_cycle() {
         let mut pages = ["a", "b", "a"].into_iter();
         let result = scan_repositories(
+            true,
             |_| Ok(page(json!([]), Some(pages.next().unwrap()))),
             |_| Ok(true),
         );
@@ -167,6 +209,7 @@ mod tests {
     #[test]
     fn github_catalog_does_not_treat_an_unknown_count_as_zero() {
         let result = scan_repositories(
+            true,
             |_| {
                 Ok(page(
                     json!([{ "nameWithOwner": "team/project", "pullRequests": null }]),
@@ -181,6 +224,7 @@ mod tests {
     #[test]
     fn first_catalog_page_is_usable_without_fetching_the_next_page() {
         scan_repositories(
+            true,
             |cursor| {
                 assert_eq!(cursor, None, "the consumer stopped after the first page");
                 Ok(page(

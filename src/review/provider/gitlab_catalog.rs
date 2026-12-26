@@ -1,12 +1,26 @@
 use super::*;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::{Mutex, mpsc::sync_channel};
+use std::thread;
 
-// Query memberships, not the host's public projects. Use visible nodes rather
-// than `count`, which GitLab computes on the relation before node redaction.
+const COUNT_WORKERS: usize = 3;
+
+// Query memberships, not the host's public projects.
 // https://docs.gitlab.com/api/graphql/reference/queries/#projects
-// https://docs.gitlab.com/api/graphql/#query-fields
 const PROJECTS: &str = r#"
+query AccountProjects($after: String) {
+  currentUser { id }
+  projects(membership: true, sort: "id_desc", first: 100, after: $after) {
+    nodes { fullPath }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"#;
+
+// Use visible nodes rather than `count`, which GitLab computes before node redaction.
+// https://docs.gitlab.com/api/graphql/#query-fields
+const REVIEW_PROJECTS: &str = r#"
 query ReviewProjects($after: String, $state: MergeRequestState!) {
   currentUser { id }
   projects(membership: true, sort: "id_desc", first: 25, after: $after) {
@@ -36,76 +50,32 @@ query ReviewRequests($path: ID!, $after: String!, $state: MergeRequestState!) {
 impl Server {
     pub(super) fn gitlab_catalog(
         &self,
-        filter: Filter,
-        mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+        filter: Option<Filter>,
+        publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let state = match filter {
+        let state = filter.map(|filter| match filter {
             Filter::Open => "opened",
             Filter::Closed => "closed",
             Filter::Merged => "merged",
-        };
-        let mut cursor = Cursor::default();
-        let mut pending_counts = Vec::new();
-        loop {
-            let reply = self
-                .gitlab_catalog_query(PROJECTS, json!({"after": cursor.after, "state": state}))?;
-            let data = catalog_data(&reply)?;
-            if !data["currentUser"]["id"].is_string() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "GitLab did not identify an authenticated account for the repository catalog.",
-                ));
-            }
-            let projects = &data["projects"];
-            let has_next = cursor.advance(next_cursor(projects)?)?;
-            let mut repositories = Vec::new();
-            for project in nodes(projects)? {
-                let path = project["fullPath"]
-                    .as_str()
-                    .ok_or_else(|| invalid_catalog("missing project fullPath"))?;
-                let mut scan = RequestScan::default();
-                let mut more = scan.add_page(project)?;
-                // A page can have no visible nodes and still have a next page.
-                while more && scan.total == 0 {
-                    more = self.gitlab_request_page(path, state, &mut scan)?;
-                }
-                if scan.total != 0 {
-                    repositories.push(Repository {
-                        path: path.to_owned(),
-                        count: (!more).then_some(scan.total),
-                    });
-                    if more {
-                        pending_counts.push((path.to_owned(), scan));
-                    }
-                }
-            }
-            if !publish(repositories)? {
-                return Ok(());
-            }
-            if !has_next {
-                break;
-            }
-        }
-
-        // Finish counts after discovering repositories so large histories don't
-        // delay showing the rest of the catalog.
-        for (path, mut scan) in pending_counts {
-            while self.gitlab_request_page(&path, state, &mut scan)? {
-                if !publish(Vec::new())? {
-                    return Ok(());
-                }
-            }
-            if !publish(vec![Repository {
-                path,
-                count: Some(scan.total),
-            }])? {
-                break;
-            }
-        }
-        Ok(())
+        });
+        scan_projects(
+            state,
+            |after| match state {
+                Some(state) => self
+                    .gitlab_catalog_query(REVIEW_PROJECTS, json!({"after": after, "state": state})),
+                None => self.gitlab_catalog_query(PROJECTS, json!({"after": after})),
+            },
+            |path, state, scan| self.gitlab_request_page(path, state, scan),
+            publish,
+        )
     }
 
-    fn gitlab_request_page(&self, path: &str, state: &str, scan: &mut RequestScan) -> io::Result<bool> {
+    fn gitlab_request_page(
+        &self,
+        path: &str,
+        state: &str,
+        scan: &mut RequestScan,
+    ) -> io::Result<bool> {
         let reply = self.gitlab_catalog_query(
             REQUESTS,
             json!({"path": path, "after": scan.cursor.after, "state": state}),
@@ -123,6 +93,127 @@ impl Server {
             Some(json!({"query": query, "variables": variables})),
         )
     }
+}
+
+fn scan_projects(
+    state: Option<&str>,
+    mut fetch_projects: impl FnMut(Option<&str>) -> io::Result<Value>,
+    fetch_requests: impl Fn(&str, &str, &mut RequestScan) -> io::Result<bool> + Sync,
+    mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut cursor = Cursor::default();
+    let mut pending_counts = Vec::new();
+    loop {
+        let reply = fetch_projects(cursor.after.as_deref())?;
+        let data = catalog_data(&reply)?;
+        if !data["currentUser"]["id"].is_string() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "GitLab did not identify an authenticated account for the repository catalog.",
+            ));
+        }
+        let projects = &data["projects"];
+        let has_next = cursor.advance(next_cursor(projects)?)?;
+        let mut repositories = Vec::new();
+        for project in nodes(projects)? {
+            let path = project["fullPath"]
+                .as_str()
+                .ok_or_else(|| invalid_catalog("missing project fullPath"))?;
+            let Some(state) = state else {
+                repositories.push(Repository {
+                    path: path.to_owned(),
+                    count: None,
+                });
+                continue;
+            };
+            let mut scan = RequestScan::default();
+            let mut more = scan.add_page(project)?;
+            // A page can have no visible nodes and still have a next page.
+            while more && scan.total == 0 {
+                more = fetch_requests(path, state, &mut scan)?;
+            }
+            if scan.total != 0 {
+                repositories.push(Repository {
+                    path: path.to_owned(),
+                    count: (!more).then_some(scan.total),
+                });
+                if more {
+                    pending_counts.push((path.to_owned(), scan));
+                }
+            }
+        }
+        if !publish(repositories)? {
+            return Ok(());
+        }
+        if !has_next {
+            break;
+        }
+    }
+
+    // Finish counts after discovery so large histories don't delay the catalog.
+    if let Some(state) = state {
+        finish_counts(
+            pending_counts,
+            |path, scan| fetch_requests(path, state, scan),
+            publish,
+        )?;
+    }
+    Ok(())
+}
+
+fn finish_counts(
+    pending: Vec<(String, RequestScan)>,
+    fetch_page: impl Fn(&str, &mut RequestScan) -> io::Result<bool> + Sync,
+    mut publish: impl FnMut(Vec<Repository>) -> io::Result<bool>,
+) -> io::Result<()> {
+    let workers = pending.len().min(COUNT_WORKERS);
+    let pending = Mutex::new(pending.into_iter());
+    thread::scope(|scope| {
+        let (send, receive) = sync_channel(0);
+        for _ in 0..workers {
+            let (send, pending, fetch_page) = (send.clone(), &pending, &fetch_page);
+            scope.spawn(move || {
+                loop {
+                    let Some((path, mut scan)) = pending.lock().unwrap().next() else {
+                        return;
+                    };
+                    loop {
+                        match fetch_page(&path, &mut scan) {
+                            Ok(true) => {
+                                // Check for a dropped catalog between requests.
+                                if send.send(Ok(Vec::new())).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(false) => {
+                                if send
+                                    .send(Ok(vec![Repository {
+                                        path,
+                                        count: Some(scan.total),
+                                    }]))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break;
+                            }
+                            Err(error) => {
+                                let _ = send.send(Err(error));
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(send);
+        for page in receive {
+            if !publish(page?)? {
+                break;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn invalid_catalog(detail: &str) -> io::Error {
@@ -220,6 +311,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gitlab_catalog_pages_through_projects_without_request_counts() {
+        let mut paths = Vec::new();
+        scan_projects(
+            None,
+            |after| {
+                let (path, next) = match after {
+                    None => ("account/no-requests", Some("next")),
+                    Some("next") => ("group/nested/private", None),
+                    Some(_) => panic!("unexpected cursor"),
+                };
+                Ok(json!({"data": {
+                    "currentUser": {"id": "gid://gitlab/User/1"},
+                    "projects": {
+                        "nodes": [{"fullPath": path}],
+                        "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                    },
+                }}))
+            },
+            |_, _, _| panic!("an unfiltered catalog must not fetch merge requests"),
+            |page| {
+                assert_eq!(page.len(), 1);
+                let row = page.into_iter().next().unwrap();
+                assert_eq!(row.count, None);
+                paths.push(row.path);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, ["account/no-requests", "group/nested/private"]);
+    }
+
+    #[test]
     fn counts_visible_requests_across_pages_including_a_redacted_page() {
         let mut scan = RequestScan::default();
         let project = |nodes, cursor: Option<&str>| {
@@ -239,6 +362,50 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(scan.total, 3);
+    }
+
+    #[test]
+    fn publishes_a_later_count_without_waiting_for_the_first_project() {
+        use std::time::Duration;
+
+        let (release_first, first) = sync_channel(1);
+        let first = Mutex::new(first);
+        let mut counts = Vec::new();
+        finish_counts(
+            ["team/slow", "team/fast"]
+                .map(|path| (path.into(), RequestScan::default()))
+                .into(),
+            |path, scan| {
+                if path == "team/slow" {
+                    first
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(io::Error::other)?;
+                    scan.total = 30;
+                } else {
+                    scan.total = 2;
+                }
+                Ok(false)
+            },
+            |page| {
+                for repo in page {
+                    if repo.path == "team/fast" {
+                        release_first.send(()).unwrap();
+                    }
+                    counts.push((repo.path, repo.count));
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            counts,
+            [
+                ("team/fast".into(), Some(2)),
+                ("team/slow".into(), Some(30))
+            ]
+        );
     }
 
     #[test]

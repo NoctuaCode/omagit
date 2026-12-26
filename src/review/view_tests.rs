@@ -111,6 +111,41 @@ fn key(reviews: &mut Reviews, code: KeyCode) {
 }
 
 #[test]
+fn panel_search_selects_a_review_preview_line_or_pending_action_without_opening_it() {
+    let mut reviews = review();
+    let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    let target = |reviews: &Reviews, query| {
+        let mut matches = PanelMatches::new(query);
+        reviews.panel_matches(&mut matches);
+        matches.target(0)
+    };
+    assert_eq!(target(&reviews, "shrd txt"), None);
+    assert_eq!(target(&reviews, "imprv nvg"), Some(0));
+    key(&mut reviews, KeyCode::Enter);
+    draw(&mut reviews, &mut terminal, false);
+    reviews.jump_to_match(target(&reviews, "shrd txt").unwrap());
+    assert!(reviews.focus == Focus::Preview);
+    assert_eq!(
+        reviews
+            .detail
+            .as_ref()
+            .unwrap()
+            .anchor(Side::Old)
+            .unwrap()
+            .line,
+        11
+    );
+    assert!(!reviews.modal());
+
+    key(&mut reviews, KeyCode::Char('a'));
+    key(&mut reviews, KeyCode::Char('X'));
+    key(&mut reviews, KeyCode::Char('p'));
+    reviews.jump_to_match(target(&reviews, "cls").unwrap());
+    assert_eq!(reviews.queue[reviews.action_cursor].kind.label(), "Close");
+    assert!(!reviews.modal() && !reviews.applying());
+}
+
+#[test]
 fn review_preview_keeps_comments_at_their_lines_and_folds_in_both_layouts() {
     let mut reviews = review();
     let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
@@ -322,8 +357,10 @@ fn server_sidebar_remains_visible_in_project_and_catalog_views() {
         count: Some(3),
     }]))
     .unwrap();
-    send.send(CatalogUpdate::Done(Err(io::Error::other("provider offline"))))
-        .unwrap();
+    send.send(CatalogUpdate::Done(Err(io::Error::other(
+        "provider offline",
+    ))))
+    .unwrap();
     reviews.tick(false);
     key(&mut reviews, KeyCode::Esc);
     let screen = draw(&mut reviews, &mut terminal, false);
