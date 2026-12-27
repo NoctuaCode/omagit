@@ -1,0 +1,21 @@
+# Omagit keyboard shortcuts. Restart Omagit after editing.
+# Omitted bindings keep their defaults. The left side is the original shortcut
+# shown in Omagit help; the right side is its new key (or a list of aliases).
+# A key assigned here no longer triggers its default action. Use [] to unbind.
+# Printable keys are case-sensitive: 'J' is distinct from 'j'. Modifiers use +.
+# Named keys: Esc, Enter, Tab, Space, Backspace, Delete, Insert, Home, End,
+# PgUp, PgDn, Up, Down, Left, Right, and F1–F24.
+# Text entry keeps its usual editing keys. Some modifier chords are not sent
+# distinctly by every terminal (for example Ctrl+I is often Tab).
+
+# Optional: replaces [keys].prefix from config.toml.
+# prefix = 'Ctrl+A'
+
+[direct]
+# 'j' = ['F6', 'F7'] # Replace j with aliases wherever j was a shortcut.
+# '/' = 'Ctrl+F'
+
+[after_prefix]
+# Available: t = layout, T = transparency, y = copy path, r = refresh,
+# p = pull options, '?' = search keybindings, Esc = cancel.
+# 'T' = 'F8'

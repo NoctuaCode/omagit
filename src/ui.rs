@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -16,12 +17,12 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    config::Settings,
+    config::{Settings, keymap::Keymap},
     desktop::{self, Palette, Theme},
     pipeline::{self, Pipelines},
     preview::Preview,
@@ -36,8 +37,10 @@ use crate::{
     },
 };
 
+mod hosted_settings;
 pub(crate) mod panel_search;
 mod remote_branches;
+use hosted_settings::HostedSettings;
 use panel_search::PanelSearch;
 use remote_branches::RemoteBranches;
 
@@ -215,8 +218,9 @@ const DIRECT_BINDINGS: &[(&str, &str)] = &[
         "2",
         "Show local branch history or browse the selected project's remote branches",
     ),
-    ("R", "Remote branches: refresh from the server"),
+    ("R", "Projects and remote branches: refresh from the server"),
     ("j/k / ↑↓", "Select a branch to preview its commits"),
+    ("Home / End", "Remote branches: select the first or last branch"),
     ("PgDn / PgUp / Ctrl+D / Ctrl+U", "Scroll the commit graph"),
     (
         "Enter / Tab / →",
@@ -299,33 +303,63 @@ const DIRECT_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+D / Ctrl+U", "Scroll the diff by half a page"),
     ("PgDn / PgUp", "Scroll the diff by a page"),
     ("q / Ctrl+C", "Quit Omagit"),
-    ("Enter", "Confirm or select in a dialog"),
-    ("Alt+Enter", "Insert a line in the commit message"),
-    ("↑↓ / Ctrl+N/P", "Move in the branch picker"),
+    ("?", "Search keybindings in hosted project, pipeline, settings, or branch views"),
+    ("Enter", "Confirm or select in a command dialog"),
     ("j/k / ↑↓", "Scroll paths in a confirmation"),
-    ("Esc", "Close a dialog or popup"),
+    ("Esc", "Close a command dialog or popup"),
+    ("PgUp / PgDn", "Pipelines / Actions: page through results or logs"),
+    ("Home / End", "Pipelines / Actions: go to the start or end of the job log"),
+];
+
+const EDITOR_BINDINGS: &[(&str, &str)] = &[
+    ("Alt+Enter", "Insert a line in the commit message"),
+    ("↑↓ / Ctrl+N / Ctrl+P", "Move in the branch picker"),
+    ("Ctrl+S", "Save a GitLab settings or variable edit"),
+    ("Esc", "Cancel text entry or close keybinding help"),
 ];
 
 const PREFIX_BINDINGS: &[(&str, &str)] = &[
     ("t", "Toggle diff layout"),
     ("T", "Toggle transparency"),
     ("y", "Copy path"),
-    ("r", "Refresh changes"),
+    ("r", "Refresh the current panel"),
     ("p", "Open Pull options from the branch list"),
     ("?", "Search keybindings"),
 ];
 
 struct KeybindSearch {
-    prefix: String,
+    bindings: Vec<(String, &'static str)>,
     query: String,
     matches: Vec<((u8, usize), usize)>,
     cursor: usize,
 }
 
 impl KeybindSearch {
-    fn new(prefix: char) -> Self {
+    fn new(keymap: &Keymap, legacy_prefix: char) -> Self {
+        let prefix = prefix_label(keymap.prefix(legacy_prefix));
+        let direct = |&(keys, label): &(&'static str, &'static str)| {
+            let keys = keymap.direct_caption(keys, legacy_prefix);
+            (binding_label(&keys).to_owned(), label)
+        };
         let mut search = Self {
-            prefix: format!("Ctrl+{}", prefix.to_ascii_uppercase()),
+            bindings: DIRECT_BINDINGS
+                .iter()
+                .map(direct)
+                .chain(PREFIX_BINDINGS.iter().map(|&(key, label)| {
+                    let keys = keymap.after_prefix.caption(key);
+                    let chord = if keys.is_empty() {
+                        binding_label(&keys).to_owned()
+                    } else {
+                        keys.split(" / ")
+                            .map(|key| format!("{prefix} {key}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    };
+                    (chord, label)
+                }))
+                .chain(review::BINDINGS.iter().chain(pipeline::BINDINGS).chain(hosted_settings::BINDINGS).map(direct))
+                .chain(EDITOR_BINDINGS.iter().map(|&(key, label)| (key.to_owned(), label)))
+                .collect(),
             query: String::new(),
             matches: Vec::new(),
             cursor: 0,
@@ -336,27 +370,9 @@ impl KeybindSearch {
 
     fn filter(&mut self) {
         let query = self.query.trim();
-        let suffix = query
-            .get(..self.prefix.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(&self.prefix))
-            .map_or(query, |_| query[self.prefix.len()..].trim_start());
         self.matches.clear();
-        for (index, &(key, label)) in DIRECT_BINDINGS
-            .iter()
-            .chain(PREFIX_BINDINGS)
-            .chain(review::BINDINGS)
-            .chain(pipeline::BINDINGS)
-            .enumerate()
-        {
-            let key_query = if (DIRECT_BINDINGS.len()
-                ..DIRECT_BINDINGS.len() + PREFIX_BINDINGS.len())
-                .contains(&index)
-            {
-                suffix
-            } else {
-                query
-            };
-            if let Some(score) = [rank(key, key_query), rank(label, query)]
+        for (index, (key, label)) in self.bindings.iter().enumerate() {
+            if let Some(score) = [rank(key, query), rank(label, query)]
                 .into_iter()
                 .flatten()
                 .min()
@@ -919,6 +935,14 @@ impl Picks {
     }
 }
 
+fn prefix_label(prefix: char) -> String {
+    format!("Ctrl+{}", prefix.to_ascii_uppercase())
+}
+
+fn binding_label(keys: &str) -> &str {
+    if keys.is_empty() { "Unbound" } else { keys }
+}
+
 struct App {
     launch_directory: PathBuf,
     workspace: Option<Workspace>,
@@ -940,6 +964,8 @@ struct App {
     in_reviews: bool,
     pipelines: Pipelines,
     in_pipelines: bool,
+    hosted_settings: HostedSettings,
+    in_hosted_settings: bool,
     picks: Picks,
     preview_scroll: usize,
     preview_height: usize,
@@ -949,6 +975,7 @@ struct App {
     /// The tree refreshed, so the loaded preview may be outdated.
     stale: bool,
     settings: Settings,
+    keymap: Keymap,
     dialog: Option<Dialog>,
     sync: Option<(&'static str, JoinHandle<io::Result<()>>)>,
     message: String,
@@ -959,9 +986,27 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
     let mut app = App::new(directory);
     let config_path = desktop::config_home().map(|base| base.join("omagit/config.toml"));
     if let Some(path) = &config_path {
-        match Settings::load(path) {
-            Ok(settings) => app.settings = settings,
+        match Settings::load_with_appearance(path) {
+            Ok((settings, appearance)) => {
+                app.settings = settings;
+                match appearance {
+                    Ok(theme) => app.theme = theme,
+                    Err(error) => app.message = format!("Could not load appearance: {error}"),
+                }
+            }
             Err(error) => app.message = format!("Could not load settings: {error}"),
+        }
+        app.theme.refresh();
+    }
+    if let Some(path) = &config_path {
+        match Keymap::load(&path.with_file_name("keymap.toml"), app.settings.prefix) {
+            Ok(keymap) => app.keymap = keymap,
+            Err(error) => {
+                if !app.message.is_empty() {
+                    app.message.push_str(" · ");
+                }
+                let _ = write!(app.message, "Could not load keymap.toml: {error}");
+            }
         }
     }
     let mut dirty = true;
@@ -975,6 +1020,7 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
             dirty |= app.projects.tick(app.in_projects && !queued_keys);
             dirty |= app.reviews.tick(app.in_reviews && !queued_keys);
             dirty |= app.pipelines.tick(app.in_pipelines && !queued_keys);
+            dirty |= app.hosted_settings.tick();
             dirty |= app
                 .remote_branches
                 .tick(app.remote_project.as_ref().filter(|_| !queued_keys));
@@ -990,6 +1036,7 @@ pub(crate) fn run(terminal: &mut DefaultTerminal, directory: &Path) -> io::Resul
             || app.projects.busy()
             || app.reviews.busy()
             || app.pipelines.busy()
+            || app.hosted_settings.busy()
             || app.remote_branches.busy()
         {
             wait.min(Duration::from_millis(50))
@@ -1052,6 +1099,8 @@ impl App {
             in_reviews: false,
             pipelines: Pipelines::default(),
             in_pipelines: false,
+            hosted_settings: HostedSettings::default(),
+            in_hosted_settings: false,
             picks: Picks::default(),
             preview_scroll: 0,
             preview_height: 1,
@@ -1059,6 +1108,7 @@ impl App {
             in_preview: false,
             stale: false,
             settings: Settings::default(),
+            keymap: Keymap::default(),
             dialog: None,
             sync: None,
             message: String::new(),
@@ -1098,11 +1148,16 @@ impl App {
         self.reviews.select_remote(project.clone());
         self.remote_project = project;
         self.remote_branches = RemoteBranches::default();
+        self.hosted_settings = HostedSettings::default();
         self.message.clear();
     }
 
     fn showing_remote_branches(&self) -> bool {
-        self.remote_project.is_some() && !self.in_projects && !self.in_reviews && !self.in_pipelines
+        self.remote_project.is_some()
+            && !self.in_projects
+            && !self.in_reviews
+            && !self.in_pipelines
+            && !self.in_hosted_settings
     }
 
     fn refresh(&mut self) {
@@ -1245,7 +1300,11 @@ impl App {
 
     /// Loads the focused branch or diff once queued input has been handled.
     fn sync_preview(&mut self) {
-        if self.in_projects || self.in_reviews || self.in_pipelines || self.remote_project.is_some()
+        if self.in_projects
+            || self.in_reviews
+            || self.in_pipelines
+            || self.in_hosted_settings
+            || self.remote_project.is_some()
         {
             return;
         }
@@ -1444,6 +1503,10 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if self.in_hosted_settings && self.dialog.is_none() {
+            self.hosted_settings.paste(text);
+            return;
+        }
         if self.in_projects && self.dialog.is_none() {
             self.projects.paste(text);
             return;
@@ -2126,9 +2189,59 @@ impl App {
         }
     }
 
+    fn prefix(&self) -> char {
+        self.keymap.prefix(self.settings.prefix)
+    }
+
+    fn keybind_search(&self) -> Dialog {
+        Dialog::Keybinds(KeybindSearch::new(&self.keymap, self.settings.prefix))
+    }
+
+    fn editing_text(&self) -> bool {
+        match &self.dialog {
+            Some(Dialog::Branch(_) | Dialog::BranchName { .. } | Dialog::Commit(..)
+                | Dialog::Keybinds(_) | Dialog::PanelSearch(_)
+                | Dialog::CommitPreview(CommitDialog::Name { .. } | CommitDialog::TagMessage { .. })) => true,
+            Some(_) => false,
+            None => (self.in_projects && self.projects.modal())
+                || (self.in_pipelines && self.pipelines.editing_text())
+                || (self.in_reviews && self.reviews.editing_text())
+                || (self.in_hosted_settings && self.hosted_settings.editing()),
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> bool {
+        let which_key = matches!(self.dialog, Some(Dialog::WhichKey));
+        let main_screen = self.dialog.is_none()
+            && !(self.in_hosted_settings && self.hosted_settings.captures_keys()
+                || self.in_projects && self.projects.modal()
+                || self.in_pipelines && self.pipelines.modal()
+                || self.in_reviews && self.reviews.modal());
+        if (main_screen || which_key)
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char(self.prefix())
+        {
+            if key.kind == KeyEventKind::Press {
+                self.dialog = Some(Dialog::WhichKey);
+            }
+            return false;
+        }
+        let key = if self.editing_text() {
+            key
+        } else {
+            let map = if which_key { &self.keymap.after_prefix } else { &self.keymap.direct };
+            let Some(key) = map.remap(key) else {
+                return false;
+            };
+            key
+        };
         // A held search confirmation must not activate the underlying row.
         if key.code == KeyCode::Enter && key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if self.in_hosted_settings && self.dialog.is_none() && self.hosted_settings.captures_keys()
+        {
+            self.hosted_settings.key(key);
             return false;
         }
         if self.in_projects && self.dialog.is_none() && self.projects.modal() {
@@ -2164,15 +2277,6 @@ impl App {
             self.reviews.key(key, self.sync.is_some());
             return false;
         }
-        if key.modifiers == KeyModifiers::CONTROL
-            && key.code == KeyCode::Char(self.settings.prefix)
-            && matches!(self.dialog, None | Some(Dialog::WhichKey))
-        {
-            if key.kind == KeyEventKind::Press {
-                self.dialog = Some(Dialog::WhichKey);
-            }
-            return false;
-        }
         if let Some(dialog) = self.dialog.take() {
             self.dialog = self.dialog_key(dialog, key);
             return false;
@@ -2195,12 +2299,28 @@ impl App {
         {
             return false;
         }
-        let tab = key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('0'..='4'));
+        if key.code == KeyCode::Char('5')
+            && key.modifiers.is_empty()
+            && !self.pipelines.supports_gitlab_tabs()
+        {
+            return false;
+        }
+        let tab = key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('0'..='5'));
+        if self.in_hosted_settings && (!tab || key.code == KeyCode::Char('5')) {
+            match key.code {
+                KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
+                KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                    self.dialog = Some(self.keybind_search());
+                }
+                _ => self.hosted_settings.key(key),
+            }
+            return false;
+        }
         if self.in_projects && !tab {
             match key.code {
                 KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
                 KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
-                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                    self.dialog = Some(self.keybind_search());
                 }
                 _ => {
                     if let Some(choice) =
@@ -2224,7 +2344,7 @@ impl App {
             match key.code {
                 KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
                 KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
-                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                    self.dialog = Some(self.keybind_search());
                 }
                 _ => self.pipelines.key(key),
             }
@@ -2234,7 +2354,7 @@ impl App {
             match key.code {
                 KeyCode::Char('q') if key.modifiers.is_empty() => return self.sync.is_none(),
                 KeyCode::Char('?') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
-                    self.dialog = Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                    self.dialog = Some(self.keybind_search());
                 }
                 _ => self.remote_branches.key(key),
             }
@@ -2279,6 +2399,7 @@ impl App {
                 self.message.clear();
             }
             self.in_projects = key.code == KeyCode::Char('0');
+            self.in_hosted_settings = key.code == KeyCode::Char('5');
             match key.code {
                 KeyCode::Char('0') => {
                     self.history = None;
@@ -2322,6 +2443,19 @@ impl App {
                     self.in_reviews = false;
                     self.in_pipelines = true;
                     self.message.clear();
+                    return false;
+                }
+                KeyCode::Char('5') => {
+                    self.history = None;
+                    self.in_reviews = false;
+                    self.in_pipelines = false;
+                    self.message.clear();
+                    self.hosted_settings.open(
+                        self.workspace
+                            .as_ref()
+                            .map(|workspace| workspace.root.clone()),
+                        self.remote_project.as_deref().cloned(),
+                    );
                     return false;
                 }
                 _ => (),
@@ -2548,7 +2682,8 @@ impl App {
                     && self.remote_project.is_none()
                     && !self.in_projects
                     && !self.in_reviews
-                    && !self.in_pipelines =>
+                    && !self.in_pipelines
+                    && !self.in_hosted_settings =>
             {
                 if let (Some(row), Some(workspace)) = (self.rows.get(self.cursor), &self.workspace)
                 {
@@ -2575,6 +2710,8 @@ impl App {
                 } else if self.in_pipelines {
                     self.pipelines
                         .key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+                } else if self.in_hosted_settings {
+                    self.hosted_settings.refresh();
                 } else if self.showing_remote_branches() {
                     self.remote_branches.refresh();
                 } else {
@@ -2591,7 +2728,7 @@ impl App {
                 return Some(Dialog::SyncOptions(SyncAction::Pull));
             }
             KeyCode::Char('?') => {
-                return Some(Dialog::Keybinds(KeybindSearch::new(self.settings.prefix)));
+                return Some(self.keybind_search());
             }
             _ => (),
         }
@@ -2879,6 +3016,7 @@ impl App {
                 !self.in_projects
                     && !self.in_reviews
                     && !self.in_pipelines
+                    && !self.in_hosted_settings
                     && self.history.is_none()
                     && !remote_branches,
                 local,
@@ -2901,43 +3039,76 @@ impl App {
                 self.in_pipelines,
                 true,
             ),
+            (" 5 Settings ", None, self.in_hosted_settings, true),
         ];
+        let visible_tab_count = tabs.len() - usize::from(!self.pipelines.supports_gitlab_tabs());
         let brand = " Omagit ";
-        let find = " / Find ";
-        let width = usize::from(area.width.saturating_sub(2));
-        let full_width = brand.len()
-            + tabs
-                .iter()
-                .map(|(label, count, ..)| {
-                    label.len() + count.map_or(0, |n| 3 + n.checked_ilog10().unwrap_or(0) as usize)
-                })
-                .sum::<usize>();
-        let title = Line::from(
-            std::iter::once(Span::styled(brand, base.fg(palette.accent)))
-                .chain(tabs.into_iter().map(|(label, count, selected, enabled)| {
-                    let style = if !enabled {
-                        border.add_modifier(Modifier::CROSSED_OUT)
-                    } else if selected {
-                        base.fg(palette.background).bg(palette.accent)
+        let find = match self.keymap.direct.caption("/") {
+            Cow::Borrowed(_) => Cow::Borrowed(" / Find "),
+            Cow::Owned(keys) if keys.is_empty() => Cow::Borrowed(""),
+            Cow::Owned(keys) => Cow::Owned(format!(" {keys} Find ")),
+        };
+        let tab_keys = ["0", "1", "2", "3", "4", "5"].map(|key| self.keymap.direct.caption(key));
+        let tab_labels: [_; 6] = std::array::from_fn(|index| {
+            let title = tabs[index].0.trim_end();
+            match &tab_keys[index] {
+                Cow::Borrowed(_) => Cow::Borrowed(title),
+                Cow::Owned(keys) => {
+                    let name = &title[2..]; // Keep the space after the default digit.
+                    if keys.is_empty() {
+                        Cow::Borrowed(name)
                     } else {
-                        border
-                    };
-                    match count {
-                        Some(n) if full_width <= width => {
-                            Span::styled(format!("{} ({n})", label.trim_end()), style)
-                        }
-                        Some(n) => Span::styled(format!("{label}{n}"), style),
-                        None => Span::styled(label, style),
+                        Cow::Owned(format!(" {keys}{name}"))
                     }
-                }))
+                }
+            }
+        });
+        let tabs = &tabs[..visible_tab_count];
+        let outer = palette
+            .block(Borders::ALL)
+            .style(base)
+            .border_style(border);
+        let title_width = outer.inner(area).width;
+        let width = usize::from(title_width);
+        let labels_width = tab_labels[..visible_tab_count].iter().map(|label| label.width()).sum::<usize>();
+        let counts_width = tabs
+            .iter()
+            .filter_map(|tab| tab.1)
+            .map(|n| 4 + n.checked_ilog10().unwrap_or(0) as usize)
+            .sum::<usize>();
+        let show_brand = brand.trim_end().len() + labels_width + counts_width <= width;
+        let show_counts = labels_width + counts_width <= width;
+        let title = Line::from(
+            show_brand
+                .then(|| Span::styled(brand.trim_end(), base.fg(palette.accent)))
+                .into_iter()
+                .chain(
+                    tabs.iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, (_, count, selected, enabled))| {
+                            let style = if !enabled {
+                                border.add_modifier(Modifier::CROSSED_OUT)
+                            } else if selected {
+                                base.fg(palette.background).bg(palette.accent)
+                            } else {
+                                border
+                            };
+                            if labels_width > width && !selected && !tab_keys[index].is_empty() {
+                                Span::styled(format!(" {}", tab_keys[index]), style)
+                            } else if let Some(n) = count.filter(|_| show_counts) {
+                                Span::styled(format!("{} ({n})", tab_labels[index]), style)
+                            } else {
+                                Span::styled(tab_labels[index].as_ref(), style)
+                            }
+                        }),
+                )
                 .collect::<Vec<_>>(),
         );
-        let show_find = title.width() + find.len() <= width;
-        let mut outer = Block::bordered()
-            .style(base)
-            .border_style(border)
+        let show_find = !find.is_empty() && title.width() + find.width() <= width;
+        let mut outer = outer
             .title(title)
-            .title_bottom(self.bindings(area.width.saturating_sub(2), palette));
+            .title_bottom(self.bindings(title_width, palette));
         if show_find {
             outer = outer.title(Line::styled(find, border).alignment(Alignment::Right));
         }
@@ -2978,6 +3149,9 @@ impl App {
                 current,
                 local.as_deref(),
             );
+        } else if self.in_hosted_settings {
+            self.hosted_settings
+                .draw(frame, body, left_width, base, palette);
         } else if self.in_pipelines {
             self.pipelines
                 .draw(frame, left, right, self.settings, palette);
@@ -3033,8 +3207,8 @@ impl App {
         } else {
             " Preview ".into()
         };
-        let panel = Block::new()
-            .borders(ratatui::widgets::Borders::LEFT | ratatui::widgets::Borders::TOP)
+        let panel = palette
+            .block(Borders::LEFT | Borders::TOP)
             .border_style(if self.in_preview {
                 base.fg(palette.accent)
             } else {
@@ -3098,8 +3272,8 @@ impl App {
             };
             left.height -= height;
             let area = Rect::new(left.x, left.bottom(), left.width, height);
-            let block = Block::new()
-                .borders(ratatui::widgets::Borders::TOP)
+            let block = palette
+                .block(Borders::TOP)
                 .border_style(if history.picks_focused { accent } else { muted })
                 .title(Span::styled(
                     format!(" Picks ({}) ", self.picks.entries.len()),
@@ -3142,8 +3316,8 @@ impl App {
                 frame.render_widget(Paragraph::new(rows), inner);
             }
         }
-        let list = Block::new()
-            .borders(ratatui::widgets::Borders::TOP)
+        let list = palette
+            .block(Borders::TOP)
             .border_style(muted)
             .title(Span::styled(" Branches ", accent));
         let list_area = list.inner(left);
@@ -3181,8 +3355,8 @@ impl App {
             frame.render_widget(Paragraph::new(rows), list_area);
         }
 
-        let panel = Block::new()
-            .borders(ratatui::widgets::Borders::LEFT | ratatui::widgets::Borders::TOP)
+        let panel = palette
+            .block(Borders::LEFT | Borders::TOP)
             .border_style(muted)
             .title(Span::styled(
                 if history.details.is_some() {
@@ -3361,14 +3535,23 @@ impl App {
     }
 
     fn bindings(&self, width: u16, palette: Palette) -> Line<'static> {
+        if !self.keymap.direct.is_default() {
+            return Line::styled(
+                format!(" {} More ", prefix_label(self.prefix())),
+                Style::default().fg(palette.foreground),
+            ).alignment(Alignment::Center);
+        }
         if self.in_projects {
             return self.projects.bindings();
         }
         if self.in_pipelines {
             return self.pipelines.bindings(width, palette);
         }
+        if self.in_hosted_settings {
+            return self.hosted_settings.bindings(width);
+        }
         if self.in_reviews {
-            return self.reviews.bindings(width, self.settings.prefix);
+            return self.reviews.bindings(width, self.prefix());
         }
         if self.showing_remote_branches() {
             return Line::from(" ↑↓/jk Select branch · PgUp/PgDn Page · R Refresh ")
@@ -3383,7 +3566,7 @@ impl App {
             muted
         };
         let more = Span::styled(
-            format!(" Ctrl+{} More ", self.settings.prefix.to_ascii_uppercase()),
+            format!(" {} More ", prefix_label(self.prefix())),
             active,
         );
         if let Some(history) = &self.history {
@@ -3393,7 +3576,7 @@ impl App {
                 " ↑↓/jk Scroll  Esc Graph  Ctrl+C/y Pick/Unpick  Y Copy hash "
             } else if history.graph_focused {
                 " ↑↓/jk Select commit  Enter Details  Ctrl+C/y Pick/Unpick  Tab Picks  Y Copy hash "
-            } else if self.settings.prefix == 'v' {
+            } else if self.prefix() == 'v' {
                 " Enter Graph  p Paste queued picks  Shift+Tab Picks  b/s/n/r/d/u/m/R Branch  f/P Sync "
             } else {
                 " Enter Graph  Ctrl+V/p Paste picks  b/s/n/r/d/u/m/R Branch  f/P Sync "
@@ -3405,7 +3588,7 @@ impl App {
                     " ↑↓/jk  Del Remove  p Paste  Tab Branches "
                 } else if history.graph_focused {
                     " ↑↓/jk  Ctrl+C/y Pick/Unpick  Tab Picks "
-                } else if self.settings.prefix == 'v' {
+                } else if self.prefix() == 'v' {
                     " Enter Graph · p Paste picks "
                 } else {
                     " Enter Graph · Ctrl+V/p Paste picks "
@@ -3693,15 +3876,39 @@ impl App {
             Dialog::Keybinds(_) => " ↑↓ Browse · Esc Close ",
             Dialog::PanelSearch(_) => " ↑↓ Pick · Enter Jump · Esc Cancel ",
         };
+        let command_hint = |pairs: &[(&str, &str)]| {
+            let hints = pairs.iter().filter_map(|&(keys, action)| {
+                let keys = self.keymap.direct.caption(keys);
+                (!keys.is_empty()).then(|| format!("{keys} {action}"))
+            }).collect::<Vec<_>>();
+            format!(" {} ", hints.join(" · "))
+        };
+        let custom_help = if which_key && !self.keymap.after_prefix.is_default() {
+            let cancel = self.keymap.after_prefix.caption("Esc");
+            Some(if cancel.is_empty() { String::new() } else { format!(" {cancel} Cancel ") })
+        } else if !self.keymap.direct.is_default() && !self.editing_text() && !which_key {
+            Some(match dialog {
+                Dialog::Confirm { .. } => command_hint(&[("Enter", "Confirm"), ("Esc", "Cancel"), ("↑↓", "Scroll")]),
+                Dialog::Push(_) => command_hint(&[("Enter", "Push"), ("Esc", "Cancel")]),
+                Dialog::BranchConfirm(_) | Dialog::CommitPreview(CommitDialog::Confirm { .. }) => {
+                    command_hint(&[("Enter", "Confirm"), ("Esc", "Cancel")])
+                }
+                Dialog::CommitPreview(CommitDialog::Pick(..)) => {
+                    command_hint(&[("↑↓ / j/k", "Move"), ("Enter", "Select"), ("Esc", "Cancel")])
+                }
+                _ => command_hint(&[("Esc", "Cancel")]),
+            })
+        } else {
+            None
+        };
+        let help = custom_help.as_deref().unwrap_or(help);
         let title = if which_key {
-            format!(
-                " {name} · Ctrl+{} ",
-                self.settings.prefix.to_ascii_uppercase()
-            )
+            format!(" {name} · {} ", prefix_label(self.prefix()))
         } else {
             format!(" {name} ")
         };
-        let popup = Block::bordered()
+        let popup = palette
+            .block(Borders::ALL)
             .style(base)
             .border_style(accent)
             .title(Span::styled(title, accent))
@@ -3711,14 +3918,16 @@ impl App {
         frame.render_widget(popup, area);
         match dialog {
             Dialog::PanelSearch(search) => search.draw(self, frame, body, base, palette),
-            Dialog::CommitPreview(dialog) => draw_commit_dialog(frame, dialog, body, base, palette),
+            Dialog::CommitPreview(dialog) => {
+                draw_commit_dialog(frame, dialog, body, base, palette, &self.keymap)
+            }
             Dialog::WhichKey => {
                 let lines: Vec<_> = PREFIX_BINDINGS
                     .iter()
                     .take(usize::from(body.height))
                     .map(|(key, label)| {
                         Line::from(vec![
-                            Span::styled(format!(" {key}  "), accent),
+                            Span::styled(format!(" {}  ", binding_label(&self.keymap.after_prefix.caption(key))), accent),
                             Span::raw(*label),
                         ])
                     })
@@ -3737,21 +3946,8 @@ impl App {
                 for (offset, &(_, index)) in
                     search.matches.iter().skip(start).take(height).enumerate()
                 {
-                    let text = if let Some(&(key, label)) = DIRECT_BINDINGS.get(index) {
-                        format!(" {key}  ·  {label}")
-                    } else if let Some(&(key, label)) =
-                        PREFIX_BINDINGS.get(index - DIRECT_BINDINGS.len())
-                    {
-                        format!(" {} {key}  ·  {label}", search.prefix)
-                    } else {
-                        let (key, label) = review::BINDINGS
-                            .iter()
-                            .chain(pipeline::BINDINGS)
-                            .nth(index - DIRECT_BINDINGS.len() - PREFIX_BINDINGS.len())
-                            .copied()
-                            .expect("search binding index");
-                        format!(" {key}  ·  {label}")
-                    };
+                    let (key, label) = &search.bindings[index];
+                    let text = format!(" {key}  ·  {label}");
                     let style = if start + offset == search.cursor {
                         base.fg(palette.background).bg(palette.accent)
                     } else {
@@ -3776,10 +3972,14 @@ impl App {
                     .iter()
                     .take(usize::from(body.height))
                     .map(|option| {
-                        let key = match option.key {
-                            KeyCode::Char(ch) => format!(" {ch}  "),
-                            _ => " Enter  ".into(),
+                        let mut character = [0; 4];
+                        let logical = match option.key {
+                            KeyCode::Char(' ') => "Space",
+                            KeyCode::Char(ch) => ch.encode_utf8(&mut character),
+                            _ => "Enter",
                         };
+                        let keys = self.keymap.direct.caption(logical);
+                        let key = format!(" {}  ", binding_label(&keys));
                         Line::from(vec![Span::styled(key, accent), Span::raw(option.label)])
                     })
                     .collect();
@@ -3939,7 +4139,12 @@ fn draw_commit_dialog(
     body: Rect,
     base: Style,
     palette: Palette,
+    keymap: &Keymap,
 ) {
+    let option = |key: &str, action: &str| {
+        let keys = keymap.direct.caption(key);
+        Line::from(format!(" {:<6} {action}", binding_label(&keys)))
+    };
     let widget = match dialog {
         CommitDialog::Confirm { operation, visible } => {
             let widget = Paragraph::new(operation.text()).style(base.fg(palette.yellow)).wrap(Wrap { trim: false });
@@ -3971,12 +4176,18 @@ fn draw_commit_dialog(
             let offset = widget.line_count(body.width).saturating_sub(usize::from(body.height));
             widget.scroll((offset.min(usize::from(u16::MAX)) as u16, 0))
         }
-        CommitDialog::TagType(_) => Paragraph::new(" Enter  Lightweight tag\n a      Annotated tag").style(base),
-        CommitDialog::Reset { .. } => Paragraph::new(" Enter  Soft reset (keep index and working files)\n m      Mixed reset (reset index, keep working files)").style(base),
-        CommitDialog::Recovery { replay, .. } => Paragraph::new(format!(
-            " Enter  Continue {}\n a      Abort {}",
-            replay.kind.label(), replay.kind.label(),
-        )).style(base),
+        CommitDialog::TagType(_) => Paragraph::new(vec![
+            option("Enter", "Lightweight tag"),
+            option("a", "Annotated tag"),
+        ]).style(base),
+        CommitDialog::Reset { .. } => Paragraph::new(vec![
+            option("Enter", "Soft reset (keep index and working files)"),
+            option("m", "Mixed reset (reset index, keep working files)"),
+        ]).style(base),
+        CommitDialog::Recovery { replay, .. } => Paragraph::new(vec![
+            option("Enter", &format!("Continue {}", replay.kind.label())),
+            option("a", &format!("Abort {}", replay.kind.label())),
+        ]).style(base),
     };
     frame.render_widget(widget, body);
 }

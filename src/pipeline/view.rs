@@ -5,7 +5,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Borders, Clear, Paragraph, Wrap},
 };
 
 use super::{Focus, Kind, Modal, Pipelines, action_label};
@@ -370,7 +370,9 @@ impl Pipelines {
             }
             Modal::Confirm { .. } => (" Confirm job action ", " Enter Confirm · Esc Back "),
         };
-        let block = Block::bordered()
+        let block = colors
+            .palette
+            .block(Borders::ALL)
             .style(colors.base)
             .border_style(colors.active())
             .title(title)
@@ -463,8 +465,9 @@ fn panel(
     } else {
         colors.muted()
     };
-    let block = Block::new()
-        .borders(borders)
+    let block = colors
+        .palette
+        .block(borders)
         .border_style(style)
         .title(Line::styled(
             format!(" {}{title} ", if focused { "› " } else { "" }),

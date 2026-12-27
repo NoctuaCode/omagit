@@ -13,6 +13,7 @@ mod gitlab;
 mod gitlab_catalog;
 pub(crate) mod pipeline;
 mod servers;
+pub(crate) mod settings;
 mod transport;
 
 pub(super) use servers::discover_servers;

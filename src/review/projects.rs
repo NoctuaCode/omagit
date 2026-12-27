@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -562,8 +562,8 @@ impl Projects {
         }
 
         let servers_focused = self.focus == Pane::Servers;
-        let panel = Block::new()
-            .borders(Borders::TOP)
+        let panel = palette
+            .block(Borders::TOP)
             .border_style(if servers_focused { accent } else { muted })
             .title(" Servers ");
         let mut inner = panel.inner(left);
@@ -608,8 +608,8 @@ impl Projects {
             }
         }
 
-        let panel = Block::new()
-            .borders(Borders::TOP | Borders::LEFT)
+        let panel = palette
+            .block(Borders::TOP | Borders::LEFT)
             .border_style(if servers_focused { muted } else { accent });
         let panel = if let Some(catalog) = &self.catalog {
             let status = if catalog.needed || catalog.updates.is_some() {
@@ -691,14 +691,17 @@ impl Projects {
             }
         } else {
             frame.render_widget(
-                Paragraph::new("Open a server to browse its repositories.")
-                    .style(muted)
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(
+                    "Open a server to browse its repositories.\n\n\
+                     For custom hosts, add omagit/review-servers.toml to your config directory.",
+                )
+                .style(muted)
+                .wrap(Wrap { trim: false }),
                 inner,
             );
         }
         if let Some(editor) = &self.editor {
-            editor.draw(frame, base, accent, warning, muted);
+            editor.draw(frame, base, accent, warning, muted, palette);
         }
     }
 }
@@ -711,6 +714,7 @@ impl CloneEditor {
         accent: Style,
         warning: Style,
         muted: Style,
+        palette: Palette,
     ) {
         let full = frame.area();
         let width = full.width.saturating_sub(2).min(80);
@@ -724,7 +728,8 @@ impl CloneEditor {
             width,
             height,
         );
-        let panel = Block::bordered()
+        let panel = palette
+            .block(Borders::ALL)
             .style(base)
             .border_style(accent)
             .title(" Clone destination ");

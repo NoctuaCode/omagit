@@ -745,6 +745,7 @@ dependencies = [
  "ratatui",
  "serde_json",
  "serde_yaml_ng",
+ "shlex",
  "toml_edit",
  "unicode-segmentation",
  "unicode-width",

@@ -6,8 +6,24 @@ use std::{
     process::{Command, Stdio},
 };
 
-use ratatui::style::Color;
+use ratatui::{
+    style::Color,
+    symbols::border,
+    widgets::{Block, BorderType, Borders},
+};
 use serde_yaml_ng::{Mapping, Value};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BorderStyle {
+    #[default]
+    Plain,
+    Rounded,
+    Double,
+    Thick,
+    Dashed,
+    RoundedDashed,
+    None,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -19,6 +35,7 @@ pub struct Palette {
     pub yellow: Color,
     pub orange: Color,
     pub muted: Color,
+    borders: BorderStyle,
 }
 
 impl Default for Palette {
@@ -32,8 +49,61 @@ impl Default for Palette {
             yellow: Color::Rgb(224, 175, 104),
             orange: Color::Rgb(255, 158, 100),
             muted: Color::Rgb(126, 135, 167),
+            borders: BorderStyle::default(),
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct PaletteOverrides {
+    foreground: Option<Color>,
+    background: Option<Color>,
+    accent: Option<Color>,
+    red: Option<Color>,
+    green: Option<Color>,
+    yellow: Option<Color>,
+    orange: Option<Color>,
+    muted: Option<Color>,
+}
+
+impl PaletteOverrides {
+    pub(crate) fn set(&mut self, role: &str, color: Color) -> bool {
+        let slot = match role {
+            "foreground" => &mut self.foreground,
+            "background" => &mut self.background,
+            "accent" => &mut self.accent,
+            "red" => &mut self.red,
+            "green" => &mut self.green,
+            "yellow" => &mut self.yellow,
+            "orange" => &mut self.orange,
+            "muted" => &mut self.muted,
+            _ => return false,
+        };
+        *slot = Some(color);
+        true
+    }
+
+    fn apply(&self, palette: Palette) -> Palette {
+        Palette {
+            foreground: self.foreground.unwrap_or(palette.foreground),
+            background: self.background.unwrap_or(palette.background),
+            accent: self.accent.unwrap_or(palette.accent),
+            red: self.red.unwrap_or(palette.red),
+            green: self.green.unwrap_or(palette.green),
+            yellow: self.yellow.unwrap_or(palette.yellow),
+            orange: self.orange.unwrap_or(palette.orange),
+            muted: self.muted.unwrap_or(palette.muted),
+            ..palette
+        }
+    }
+}
+
+pub(crate) fn parse_rgb(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(Color::from_u32)
 }
 
 pub(crate) fn config_home() -> Option<PathBuf> {
@@ -49,18 +119,48 @@ impl Palette {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
-        let colors = toml_edit::Document::parse(text).ok()?;
-        let color = |key: &str| {
-            let hex = colors.get(key)?.as_str()?.strip_prefix('#')?;
-            if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
+    pub(crate) fn block<'a>(&self, sides: Borders) -> Block<'a> {
+        let block = Block::new();
+        let kind = match self.borders {
+            BorderStyle::Plain => BorderType::Plain,
+            BorderStyle::Rounded => BorderType::Rounded,
+            BorderStyle::Double => BorderType::Double,
+            BorderStyle::Thick => BorderType::Thick,
+            BorderStyle::Dashed => BorderType::LightDoubleDashed,
+            BorderStyle::RoundedDashed => {
+                let dashed = BorderType::LightDoubleDashed.to_border_set();
+                return block.borders(sides).border_set(border::Set {
+                    vertical_left: dashed.vertical_left,
+                    vertical_right: dashed.vertical_right,
+                    horizontal_top: dashed.horizontal_top,
+                    horizontal_bottom: dashed.horizontal_bottom,
+                    ..BorderType::Rounded.to_border_set()
+                });
             }
-            u32::from_str_radix(hex, 16).ok().map(Color::from_u32)
+            // Ratatui reserves space for titles even when the corresponding border is off.
+            BorderStyle::None => return block,
+        };
+        block.borders(sides).border_type(kind)
+    }
+
+    fn parse(text: &str, borders: BorderStyle) -> io::Result<Self> {
+        let colors = toml_edit::Document::parse(text)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid colors TOML"))?;
+        let color = |key: &str| {
+            colors
+                .get(key)
+                .and_then(toml_edit::Item::as_str)
+                .and_then(parse_rgb)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{key} must be a \"#RRGGBB\" color"),
+                    )
+                })
         };
         let red = color("color1")?;
         let yellow = color("color3")?;
-        Some(Self {
+        Ok(Self {
             foreground: color("foreground")?,
             background: color("background")?,
             accent: color(if colors.contains_key("accent") {
@@ -83,6 +183,7 @@ impl Palette {
             } else {
                 "color7"
             })?,
+            borders,
         })
     }
 }
@@ -100,31 +201,66 @@ pub fn mix(base: Color, over: Color, weight: u8) -> Color {
 
 pub struct Theme {
     pub palette: Palette,
-    path: Option<PathBuf>,
+    live_path: Option<PathBuf>,
+    overrides: PaletteOverrides,
 }
 
 impl Theme {
     pub fn new() -> Self {
-        let mut theme = Self {
-            palette: Palette::default(),
-            path: xdg_config()
-                .or_else(home_config)
-                .map(|base| base.join("omarchy/current/theme/colors.toml")),
-        };
-        theme.refresh();
-        theme
+        Self::omarchy(BorderStyle::default(), PaletteOverrides::default())
+    }
+
+    pub(crate) fn omarchy(borders: BorderStyle, overrides: PaletteOverrides) -> Self {
+        Self {
+            palette: overrides.apply(Palette {
+                borders,
+                ..Palette::default()
+            }),
+            live_path: config_home().map(|base| base.join("omarchy/current/theme/colors.toml")),
+            overrides,
+        }
+    }
+
+    pub(crate) fn builtin(borders: BorderStyle, overrides: PaletteOverrides) -> Self {
+        Self {
+            palette: overrides.apply(Palette {
+                borders,
+                ..Palette::default()
+            }),
+            live_path: None,
+            overrides,
+        }
+    }
+
+    pub(crate) fn custom(
+        path: &Path,
+        borders: BorderStyle,
+        overrides: PaletteOverrides,
+    ) -> io::Result<Self> {
+        let palette = Self::read_palette(path, borders).map_err(|error| {
+            io::Error::new(error.kind(), format!("could not load {path:?}: {error}"))
+        })?;
+        Ok(Self {
+            palette: overrides.apply(palette),
+            live_path: None,
+            overrides,
+        })
+    }
+
+    fn read_palette(path: &Path, borders: BorderStyle) -> io::Result<Palette> {
+        let text = fs::read_to_string(path)?;
+        Palette::parse(&text, borders)
     }
 
     pub fn refresh(&mut self) -> bool {
-        // Reopen the unresolved path so directory replacements and symlink switches are visible.
-        let Some(next) = self
-            .path
-            .as_deref()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|text| Palette::parse(&text))
-        else {
+        let Some(path) = &self.live_path else {
             return false;
         };
+        // Reopen the unresolved path so directory replacements and symlink switches are visible.
+        let Ok(next) = Self::read_palette(path, self.palette.borders) else {
+            return false;
+        };
+        let next = self.overrides.apply(next);
         let changed = self.palette != next;
         self.palette = next;
         changed

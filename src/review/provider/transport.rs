@@ -172,21 +172,36 @@ impl Server {
     }
 
     pub(super) fn pages(&self, endpoint: &str) -> io::Result<Vec<Value>> {
-        self.list_pages(endpoint, None)
+        self.map_pages(endpoint, Ok)
+    }
+
+    pub(super) fn map_pages<T>(
+        &self,
+        endpoint: &str,
+        parse: impl FnMut(Value) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        self.list_pages(endpoint, None, parse)
     }
 
     pub(super) fn wrapped_pages(&self, endpoint: &str, key: &str) -> io::Result<Vec<Value>> {
-        self.list_pages(endpoint, Some(key))
+        self.list_pages(endpoint, Some(key), Ok)
     }
 
-    fn list_pages(&self, endpoint: &str, key: Option<&str>) -> io::Result<Vec<Value>> {
+    fn list_pages<T>(
+        &self,
+        endpoint: &str,
+        key: Option<&str>,
+        mut parse: impl FnMut(Value) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
         let sep = if endpoint.contains('?') { '&' } else { '?' };
         let mut values = Vec::new();
         for page in 1.. {
             let path = format!("{endpoint}{sep}per_page=100&page={page}");
             let bytes = self.request(&path, "GET", None)?;
             let response = response(&bytes)?;
-            values.extend(page_rows(response.body, key)?);
+            for row in page_rows(response.body, key)? {
+                values.push(parse(row)?);
+            }
             // Use the relation, never the URL supplied by the peer.
             if !response.next(self.forge) {
                 break;

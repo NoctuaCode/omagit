@@ -1,0 +1,30 @@
+[appearance]
+# Use the terminal's background (and its transparency, if enabled). Toggle with prefix then T.
+transparent = false
+
+# "omarchy" follows the active Omarchy theme, falling back to built-in colors.
+# "builtin" always uses Omagit's built-in colors.
+# "custom" loads an Omarchy-format colors.toml on launch. Set colors_file when using "custom".
+theme = "omarchy"
+# Relative to this config file's directory, or an absolute path.
+# Use foreground, background, color1, color2, color3, accent (or color4), and color8 (or color7).
+# colors_file = "colors.toml"
+
+# Border lines: "plain", "double", "thick", "dashed", or "none" (keep panel titles).
+borders = "plain"
+# Corners: "square" or "rounded". Rounded corners work with plain or dashed lines.
+border_corners = "square"
+
+# Override individual colors from any theme with "#RRGGBB" values.
+# Roles: foreground, background, accent, red, green, yellow, orange, muted.
+# [appearance.colors]
+# accent = "#7aa2f7"
+
+[layout]
+# Show the diff panes one above the other instead of side by side. Toggle with prefix then t.
+stacked = false
+
+[keys]
+# Legacy prefix. To override it or remap other shortcuts, edit keymap.toml.
+# Use Ctrl plus a letter other than C, D, I, M or U.
+prefix = "ctrl-b"

@@ -145,6 +145,11 @@ impl Pipelines {
         }
     }
 
+    pub(crate) fn supports_gitlab_tabs(&self) -> bool {
+        // Don't show GitLab-only tabs while identifying a local checkout's forge.
+        !self.discover_needed && self.kind == Kind::Gitlab
+    }
+
     pub(crate) fn run_count(&self) -> Option<usize> {
         self.client.as_ref().map(|_| self.pipelines.len())
     }
@@ -255,6 +260,7 @@ impl Pipelines {
             match task.join() {
                 Ok(reply) => self.finish(reply),
                 Err(_) => {
+                    self.discover_needed = false;
                     self.status = "Pipeline request stopped unexpectedly. Press R to retry.".into()
                 }
             }
@@ -267,7 +273,6 @@ impl Pipelines {
         if self.discover_needed
             && let Some(root) = self.root.clone()
         {
-            self.discover_needed = false;
             self.pending = Some(thread::spawn(move || {
                 Reply::Discover(Client::discover(&root))
             }));
@@ -322,6 +327,7 @@ impl Pipelines {
     fn finish(&mut self, reply: Reply) {
         match reply {
             Reply::Discover(Ok(project)) => {
+                self.discover_needed = false;
                 let scope = project.scope();
                 let kind = project.kind();
                 if self.scope != scope || self.kind != kind {
@@ -335,6 +341,7 @@ impl Pipelines {
                 self.discovered = Some(project);
             }
             Reply::Discover(Err(error)) => {
+                self.discover_needed = false;
                 self.discovered = None;
                 self.client = None;
                 self.pipelines.clear();
@@ -418,6 +425,10 @@ impl Pipelines {
             }
             Reply::Jobs(..) | Reply::Artifacts(..) | Reply::Trace(..) => (),
         }
+    }
+
+    pub(crate) fn editing_text(&self) -> bool {
+        matches!(self.modal, Some(Modal::Variables { .. }))
     }
 
     pub(crate) fn paste(&mut self, text: &str) {

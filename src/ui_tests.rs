@@ -185,6 +185,76 @@ fn searches_keybindings_by_action_and_configured_chord_without_running_them() {
     assert!(!app.settings.transparent);
 }
 
+#[test]
+fn keymap_file_remaps_commands_and_help_without_changing_text_input() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("keymap.toml");
+    fs::write(&path, "\
+prefix = 'Ctrl+A'
+[direct]
+'/' = ['F6', 'Ctrl+F']
+'q' = 'p'
+[after_prefix]
+'T' = 'F8'
+'?' = 'F9'
+").unwrap();
+    let mut app = App::new(&fixture.repo);
+    app.keymap = super::Keymap::load(&path, app.settings.prefix).unwrap();
+
+    key(&mut app, KeyCode::Char('/'));
+    assert!(app.dialog.is_none());
+    key(&mut app, KeyCode::F(6));
+    assert!(matches!(app.dialog, Some(super::Dialog::PanelSearch(_))));
+    key(&mut app, KeyCode::Char('/'));
+    assert!(screen(&mut app).contains("/▏"));
+    key(&mut app, KeyCode::Esc);
+    app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(matches!(app.dialog, Some(super::Dialog::PanelSearch(_))));
+    key(&mut app, KeyCode::Esc);
+
+    let open_prefix = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    app.key(open_prefix);
+    let popup = screen(&mut app);
+    assert!(popup.contains("Which-Key · Ctrl+A"));
+    assert!(popup.contains("F8  Toggle transparency"));
+    key(&mut app, KeyCode::Char('T'));
+    assert!(!app.settings.transparent);
+    app.key(open_prefix);
+    key(&mut app, KeyCode::F(8));
+    assert!(app.settings.transparent);
+
+    app.key(open_prefix);
+    key(&mut app, KeyCode::F(9));
+    app.paste("ctrl+a f8");
+    assert!(screen(&mut app).contains("Ctrl+A F8  ·  Toggle transparency"));
+    key(&mut app, KeyCode::Esc);
+
+    app.key(open_prefix);
+    key(&mut app, KeyCode::F(9));
+    app.paste("fuzzy-find");
+    assert!(screen(&mut app).contains("F6 / Ctrl+F  ·  Fuzzy-find"));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('q'));
+    assert!(app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)));
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn keymap_rejects_duplicate_physical_keys_and_the_active_prefix() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("keymap.toml");
+    for (text, diagnostic) in [
+        ("[direct]\n'j' = 'J'\n'k' = 'Shift+J'\n", "assigned more than once"),
+        ("prefix = 'Ctrl+A'\n[direct]\n'j' = 'Ctrl+A'\n", "reserved for the prefix"),
+        ("[after_prefix]\n'b' = 'F5'\n", "no shortcut"),
+    ] {
+        fs::write(&path, text).unwrap();
+        let error = super::Keymap::load(&path, 'b').err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(diagnostic));
+    }
+}
+
 fn find(app: &mut App, query: &str) {
     key(app, KeyCode::Char('/'));
     app.paste(query);
@@ -295,7 +365,7 @@ fn panel_search_jumps_within_branches_graph_details_and_picks() {
 }
 
 #[test]
-fn panel_search_is_available_in_projects_reviews_and_pipelines() {
+fn panel_search_is_available_in_hosted_tabs() {
     let fixture = Fixture::new();
     let mut app = App::new(&fixture.repo);
     key(&mut app, KeyCode::Char('0'));
@@ -337,6 +407,11 @@ fn pipeline_tab_can_open_and_return_to_other_tabs_without_a_workspace() {
     assert!(screen(&mut app).contains("Open a hosted repository"));
     key(&mut app, KeyCode::Char('1'));
     assert!(!screen(&mut app).contains("Open a hosted repository"));
+
+    key(&mut app, KeyCode::Char('5'));
+    find(&mut app, "qq");
+    let rendered = screen(&mut app);
+    assert!(rendered.contains("Settings / qq") && rendered.contains("No matches"));
 }
 
 #[test]
@@ -387,6 +462,9 @@ fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
     key(&mut app, KeyCode::Char('4'));
     let actions = screen(&mut app);
     assert!(actions.contains("Workflow runs") && actions.contains("github.example/team/widget"));
+    assert!(!actions.contains("5 Settings"));
+    key(&mut app, KeyCode::Char('5'));
+    assert!(screen(&mut app).contains("Workflow runs"));
 
     remote.git(&[
         "remote",
@@ -402,6 +480,7 @@ fn remote_project_switches_forge_tabs_without_exposing_the_local_checkout() {
     key(&mut app, KeyCode::Char('3'));
     let reviews = screen(&mut app);
     assert!(reviews.contains("3 MRs") && reviews.contains("4 Pipelines"));
+    assert!(reviews.contains("5 Settings"));
     assert!(reviews.contains("gitlab.example/team/subgroup/other"));
     assert!(!reviews.contains("github.example/team/widget"));
     key(&mut app, KeyCode::Char('R'));

@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -695,8 +695,9 @@ impl Reviews {
                 (1, false, false) => "1 repository".into(),
                 (_, false, false) => format!("{count} repositories"),
             };
-            let panel = Block::new()
-                .borders(Borders::TOP | Borders::LEFT)
+            let panel = colors
+                .palette
+                .block(Borders::TOP | Borders::LEFT)
                 .border_style(if self.focus == Focus::List {
                     colors.heading
                 } else {
@@ -761,8 +762,9 @@ impl Reviews {
             self.draw_modal(frame, colors);
             return;
         }
-        let list = Block::new()
-            .borders(Borders::TOP)
+        let list = colors
+            .palette
+            .block(Borders::TOP)
             .title(format!(" {state} · {} ", self.requests.len()))
             .border_style(if self.focus == Focus::List {
                 colors.heading
@@ -825,8 +827,9 @@ impl Reviews {
             }
         }
 
-        let panel = Block::new()
-            .borders(Borders::TOP | Borders::LEFT)
+        let panel = colors
+            .palette
+            .block(Borders::TOP | Borders::LEFT)
             .border_style(if self.focus == Focus::Preview {
                 colors.heading
             } else {
@@ -897,8 +900,9 @@ impl Reviews {
             return;
         }
         let focused = self.focus == Focus::Actions;
-        let panel = Block::new()
-            .borders(Borders::TOP)
+        let panel = colors
+            .palette
+            .block(Borders::TOP)
             .border_style(if focused {
                 colors.heading
             } else {
@@ -949,8 +953,9 @@ impl Reviews {
             return;
         };
         let focused = self.focus == Focus::Servers;
-        let panel = Block::new()
-            .borders(Borders::TOP)
+        let panel = colors
+            .palette
+            .block(Borders::TOP)
             .border_style(if focused {
                 colors.heading
             } else {
@@ -1188,7 +1193,9 @@ impl Reviews {
                 )
             }
         };
-        let panel = Block::bordered()
+        let panel = colors
+            .palette
+            .block(Borders::ALL)
             .style(colors.base)
             .border_style(colors.heading)
             .title(safe_text(title.as_bytes()).into_owned())

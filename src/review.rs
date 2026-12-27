@@ -17,7 +17,9 @@ pub(crate) mod projects;
 mod provider;
 mod view;
 
-pub(crate) use provider::{Project, RemoteBranch, pipeline as pipeline_api};
+pub(crate) use provider::{
+    Project, RemoteBranch, pipeline as pipeline_api, settings as settings_api,
+};
 
 use provider::{
     Account, Anchor, Details, DraftComment, Filter, Mutation, Repository, Request, Server, Side,
@@ -616,6 +618,10 @@ impl Reviews {
             }
         }
         changed
+    }
+
+    pub(crate) fn editing_text(&self) -> bool {
+        matches!(self.modal, Some(Modal::Input { .. }))
     }
 
     pub(crate) fn paste(&mut self, paste: &str) {

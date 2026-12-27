@@ -10,7 +10,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Borders, Paragraph, Wrap},
 };
 
 use super::panel_search::PanelMatches;
@@ -164,8 +164,8 @@ impl RemoteBranches {
         } else {
             "Remote branches · Loading…"
         };
-        let list = Block::new()
-            .borders(Borders::TOP)
+        let list = palette
+            .block(Borders::TOP)
             .border_style(base.fg(palette.accent))
             .title(title);
         let area = list.inner(left);
@@ -196,8 +196,8 @@ impl RemoteBranches {
         }
 
         let scope = project.scope_label();
-        let details = Block::new()
-            .borders(Borders::TOP | Borders::LEFT)
+        let details = palette
+            .block(Borders::TOP | Borders::LEFT)
             .border_style(muted)
             .title(safe_text(scope.as_bytes()).into_owned());
         let area = details.inner(right);

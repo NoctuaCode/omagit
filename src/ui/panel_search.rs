@@ -181,6 +181,9 @@ impl App {
         if self.in_projects {
             self.projects
                 .panel_matches(results, self.workspace.is_some())
+        } else if self.in_hosted_settings {
+            self.hosted_settings.panel_matches(results);
+            "Settings"
         } else if self.in_pipelines {
             self.pipelines.panel_matches(results)
         } else if self.in_reviews {
@@ -234,6 +237,8 @@ impl App {
     fn jump_to_match(&mut self, index: usize) {
         if self.in_projects {
             self.projects.jump_to_match(index);
+        } else if self.in_hosted_settings {
+            self.hosted_settings.jump_to_match(index);
         } else if self.in_pipelines {
             self.pipelines.jump_to_match(index);
         } else if self.in_reviews {
