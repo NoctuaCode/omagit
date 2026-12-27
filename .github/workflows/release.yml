@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    if: ${{ github.event.created }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build OmaGit
+        run: cargo build --release --locked
+
+      - name: Package Linux x86-64 executable
+        run: tar -czf target/omagit-linux-x86_64.tar.gz -C target/release omagit
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" target/omagit-linux-x86_64.tar.gz
+          --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
