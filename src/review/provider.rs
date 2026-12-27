@@ -161,10 +161,7 @@ pub(crate) struct RemoteBranch {
 #[derive(Clone, PartialEq, Eq)]
 enum Auth {
     Cli,
-    Token {
-        name: String,
-        secret: Arc<str>,
-    },
+    Token(Arc<str>),
     Pinned {
         secret: Arc<str>,
         gitlab_base: Option<String>,
@@ -175,6 +172,7 @@ enum Auth {
 pub(crate) struct Server {
     host: String,
     forge: Forge,
+    name: Option<Arc<str>>,
     auth: Auth,
 }
 
@@ -215,12 +213,10 @@ impl Project {
         }
         .ok_or_else(|| io::Error::other("Set omagit.reviewRemote to a hosted Git remote."))?;
         let (host, mut path, web_remote) = remote_project(root, remote)?;
-        let configured_forge = git_setting(root, "omagit.reviewProvider")?;
-        let forge = match configured_forge.as_deref() {
-            Some("github") => Forge::Github,
-            Some("gitlab") => Forge::Gitlab,
-            None if host == "github.com" || host.ends_with(".ghe.com") => Forge::Github,
-            None => Forge::Gitlab,
+        let configured_forge = match git_setting(root, "omagit.reviewProvider")?.as_deref() {
+            Some("github") => Some(Forge::Github),
+            Some("gitlab") => Some(Forge::Gitlab),
+            None => None,
             Some(_) => {
                 return Err(io::Error::other(
                     "omagit.reviewProvider must be github or gitlab.",
@@ -228,21 +224,7 @@ impl Project {
             }
         };
         let (servers, _) = discover_servers();
-        let matched = || {
-            servers.iter().filter(|server| {
-                server.host == host && (configured_forge.is_none() || server.forge == forge)
-            })
-        };
-        let mut cli = matched().filter(|server| matches!(server.auth, Auth::Cli));
-        let profile = cli.find(|server| server.forge == forge).or_else(|| {
-            let mut alternate = matched().filter(|server| matches!(server.auth, Auth::Cli));
-            alternate.next().filter(|_| alternate.next().is_none())
-        });
-        let server = profile.cloned().unwrap_or(Server {
-            host,
-            forge,
-            auth: Auth::Cli,
-        });
+        let server = checkout_server(host, configured_forge, &servers);
         let remote_path = path.clone();
         if server.forge == Forge::Gitlab
             && web_remote
@@ -302,6 +284,7 @@ impl Project {
         Server {
             host: "github.example".into(),
             forge: Forge::Github,
+            name: None,
             auth: Auth::Cli,
         }
         .project(path, None)
@@ -501,18 +484,51 @@ impl Project {
     }
 }
 
+fn checkout_server(host: String, configured_forge: Option<Forge>, servers: &[Server]) -> Server {
+    let preferred = configured_forge.unwrap_or_else(|| {
+        if host == "github.com" || host.ends_with(".ghe.com") {
+            Forge::Github
+        } else {
+            Forge::Gitlab
+        }
+    });
+    let mut matching_host = servers.iter().filter(|server| server.host == host);
+    let mut cli = matching_host
+        .clone()
+        .filter(|server| matches!(server.auth, Auth::Cli));
+    if let Some(profile) = cli.clone().find(|server| server.forge == preferred) {
+        return profile.clone();
+    }
+    let mut forge = preferred;
+    if configured_forge.is_none() {
+        if let Some(alternate) = cli.next() {
+            return alternate.clone();
+        }
+        // A token-only profile can identify the forge, but checkout discovery never selects
+        // a stored token implicitly. Select that named account in Projects or Reviews instead.
+        if !matching_host.clone().any(|server| server.forge == preferred)
+            && let Some(profile) = matching_host.next()
+        {
+            forge = profile.forge;
+        }
+    }
+    Server {
+        host,
+        forge,
+        name: None,
+        auth: Auth::Cli,
+    }
+}
+
 impl Server {
     pub fn profile(&self) -> &str {
-        match &self.auth {
-            Auth::Cli | Auth::Pinned { .. } => self.forge.cli(),
-            Auth::Token { name, .. } => name,
-        }
+        self.name.as_deref().unwrap_or_else(|| self.forge.cli())
     }
 
     pub fn label(&self) -> String {
-        match &self.auth {
-            Auth::Cli | Auth::Pinned { .. } => format!("{} · {}", self.host, self.forge.cli()),
-            Auth::Token { name, .. } => format!("{name} · {} · {}", self.host, self.forge.cli()),
+        match &self.name {
+            None => format!("{} · {}", self.host, self.forge.cli()),
+            Some(name) => format!("{name} · {} · {}", self.host, self.forge.cli()),
         }
     }
 
@@ -745,6 +761,39 @@ mod tests {
         assert!(!Forge::Github.valid_project_path("group/sub/repo"));
         assert!(Forge::Gitlab.valid_project_path("group/sub/repo"));
         assert!(!Forge::Gitlab.valid_project_path("group/../repo"));
+    }
+
+    #[test]
+    fn checkout_uses_the_named_cli_login_only_for_its_host_and_forge() {
+        let login = Server {
+            host: "code.example".into(),
+            forge: Forge::Github,
+            name: Some("Work".into()),
+            auth: Auth::Cli,
+        };
+        let profiles = [login];
+        let server = checkout_server("code.example".into(), None, &profiles);
+        let local = server.project("owner/repo", None);
+        assert_eq!(local.scope_label(), "code.example/owner/repo · Work");
+        assert_eq!(local.marker(), "#");
+
+        let different = checkout_server("elsewhere.example".into(), None, &profiles);
+        assert_eq!(different.label(), "elsewhere.example · glab");
+        let override_forge = checkout_server("code.example".into(), Some(Forge::Gitlab), &profiles);
+        assert_eq!(override_forge.label(), "code.example · glab");
+    }
+
+    #[test]
+    fn token_profile_informs_checkout_forge_without_selecting_the_token() {
+        let profiles = [Server {
+            host: "code.example".into(),
+            forge: Forge::Github,
+            name: Some("Bot".into()),
+            auth: Auth::Token("opaque".into()),
+        }];
+        let server = checkout_server("code.example".into(), None, &profiles);
+        assert_eq!(server.label(), "code.example · gh");
+        assert!(matches!(server.auth, Auth::Cli));
     }
 
     #[test]

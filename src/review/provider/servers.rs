@@ -44,11 +44,23 @@ pub(in crate::review) fn discover_servers() -> (Vec<Server>, String) {
     servers.dedup();
     if let Some(config) = config {
         match custom_file(&config.join(PROFILE_FILE)) {
-            Ok(mut custom) => servers.append(&mut custom),
+            Ok(custom) => merge_profiles(&mut servers, custom),
             Err(error) => warnings.push(error.to_string()),
         }
     }
     (servers, warnings.join(" "))
+}
+
+fn merge_profiles(discovered: &mut Vec<Server>, custom: Vec<Server>) {
+    // A named login is the same CLI account for this provider and host, not a second login.
+    discovered.retain(|server| {
+        !custom.iter().any(|entry| {
+            matches!(entry.auth, Auth::Cli)
+                && server.host == entry.host
+                && server.forge == entry.forge
+        })
+    });
+    discovered.extend(custom);
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
@@ -118,6 +130,7 @@ fn add_cli(servers: &mut Vec<Server>, forge: Forge, host: &str) {
         servers.push(Server {
             host: host.to_ascii_lowercase(),
             forge,
+            name: None,
             auth: Auth::Cli,
         });
     }
@@ -165,12 +178,12 @@ fn custom_profiles(text: &str) -> io::Result<Vec<Server>> {
     let entries = entries
         .as_array_of_tables()
         .ok_or_else(|| io::Error::other("Use [[server]] entries in review-servers.toml."))?;
-    let mut servers = Vec::with_capacity(entries.len());
+    let mut servers: Vec<Server> = Vec::with_capacity(entries.len());
     let mut names = std::collections::HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let error = || {
             io::Error::other(format!(
-                "Invalid name, provider, host, or token for server {} in review-servers.toml.",
+                "Invalid fields for server {} in review-servers.toml. Use name, provider, host, and optional token.",
                 index + 1
             ))
         };
@@ -182,7 +195,6 @@ fn custom_profiles(text: &str) -> io::Result<Vec<Server>> {
         };
         let name = get("name")?;
         let host = get("host")?;
-        let secret = get("token")?;
         let forge = match get("provider")? {
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
@@ -191,19 +203,42 @@ fn custom_profiles(text: &str) -> io::Result<Vec<Server>> {
         if name.trim().is_empty()
             || name.chars().any(char::is_control)
             || !valid_host(host)
-            || secret.is_empty()
-            || !secret.bytes().all(|byte| byte.is_ascii_graphic())
             || !names.insert(name)
+            || entry
+                .iter()
+                .any(|(key, _)| !matches!(key, "name" | "provider" | "host" | "token"))
         {
             return Err(error());
         }
+        let auth = match entry.get("token") {
+            Some(token) => {
+                let secret = token
+                    .as_str()
+                    .filter(|secret| {
+                        !secret.is_empty() && secret.bytes().all(|byte| byte.is_ascii_graphic())
+                    })
+                    .ok_or_else(error)?;
+                Auth::Token(secret.into())
+            }
+            None => {
+                if servers.iter().any(|server| {
+                    matches!(server.auth, Auth::Cli)
+                        && server.forge == forge
+                        && server.host.eq_ignore_ascii_case(host)
+                }) {
+                    return Err(io::Error::other(format!(
+                        "Duplicate CLI profile for server {} in review-servers.toml.",
+                        index + 1
+                    )));
+                }
+                Auth::Cli
+            }
+        };
         servers.push(Server {
             host: host.to_ascii_lowercase(),
             forge,
-            auth: Auth::Token {
-                name: name.into(),
-                secret: secret.into(),
-            },
+            name: Some(name.into()),
+            auth,
         });
     }
     Ok(servers)
@@ -249,5 +284,64 @@ mod tests {
             .err()
             .unwrap();
         assert!(!error.to_string().contains("opaque"));
+    }
+
+    #[test]
+    fn named_cli_profile_replaces_only_the_matching_discovered_login() {
+        let mut discovered = cli_config(
+            Forge::Github,
+            "code.example:\n  user: dev\nother.example:\n  user: dev\n",
+        )
+        .unwrap();
+        add_cli(&mut discovered, Forge::Gitlab, "code.example");
+        let custom = custom_profiles(
+            r#"
+[[server]]
+name = "Work login"
+provider = "github"
+host = "Code.Example"
+
+[[server]]
+name = "Bot"
+provider = "github"
+host = "code.example"
+token = "opaque"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(custom[0].auth, Auth::Cli));
+        assert!(matches!(&custom[1].auth, Auth::Token(secret) if &**secret == "opaque"));
+
+        merge_profiles(&mut discovered, custom);
+        assert_eq!(
+            discovered.iter().map(Server::label).collect::<Vec<_>>(),
+            [
+                "other.example · gh",
+                "code.example · glab",
+                "Work login · code.example · gh",
+                "Bot · code.example · gh",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_tokens_do_not_fall_back_to_cli_auth() {
+        let profile = "[[server]]\nname='Work'\nprovider='gitlab'\nhost='code.example'\n";
+        for field in [
+            "token=''",
+            "token=1",
+            "token='not a token'",
+            "tokn='opaque'",
+        ] {
+            let error = custom_profiles(&format!("{profile}{field}")).err().unwrap();
+            assert!(!error.to_string().contains("opaque"));
+        }
+    }
+
+    #[test]
+    fn duplicate_cli_profiles_are_rejected_after_host_normalization() {
+        let config = "[[server]]\nname='Work'\nprovider='github'\nhost='code.example'\n[[server]]\nname='Other'\nprovider='github'\nhost='CODE.EXAMPLE'";
+        let error = custom_profiles(config).err().unwrap();
+        assert!(error.to_string().contains("Duplicate CLI profile"));
     }
 }

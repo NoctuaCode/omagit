@@ -13,6 +13,7 @@ const GITLAB_TOKENS: &[&str] = &[
     "GITLAB_ACCESS_TOKEN",
     "OAUTH_TOKEN",
     "JOB_TOKEN",
+    "CI_JOB_TOKEN",
 ];
 
 // Git appends the operation (`get`, `store`, or `erase`) to this fixed snippet.
@@ -79,22 +80,8 @@ impl Server {
                 }
                 let instance = reply["instance_url"]
                     .as_str()
-                    .ok_or_else(credential_error)?
-                    .trim_end_matches('/');
-                let authority = format!("https://{}", self.host);
-                let suffix = instance
-                    .strip_prefix(&authority)
                     .ok_or_else(credential_error)?;
-                if !suffix.is_empty()
-                    && !suffix
-                        .strip_prefix('/')
-                        .is_some_and(|path| valid_path(&format!("{path}/project")))
-                {
-                    return Err(io::Error::other(
-                        "GitLab CLI returned an API endpoint outside the selected HTTPS host.",
-                    ));
-                }
-                gitlab_base = Some(instance.into());
+                gitlab_base = Some(gitlab_instance_base(&self.host, instance)?);
                 reply["token"]["token"]
                     .as_str()
                     .ok_or_else(credential_error)?
@@ -105,12 +92,11 @@ impl Server {
             return Err(credential_error());
         }
         Ok(Self {
-            host: self.host.clone(),
-            forge: self.forge,
             auth: Auth::Pinned {
                 secret,
                 gitlab_base,
             },
+            ..self.clone()
         })
     }
 
@@ -239,7 +225,7 @@ impl Server {
 
     fn request_secret(&self) -> io::Result<&str> {
         match &self.auth {
-            Auth::Token { secret, .. } | Auth::Pinned { secret, .. } => Ok(secret),
+            Auth::Token(secret) | Auth::Pinned { secret, .. } => Ok(secret),
             Auth::Cli => Err(io::Error::other(
                 "Review credentials were not bound to this request.",
             )),
@@ -300,6 +286,7 @@ impl Server {
                             "GITLAB_ORGANIZATION_ID",
                             "GLAB_IS_OAUTH2",
                             "GLAB_CLIENT_CERT",
+                            "GLAB_CLIENT_CERT_PASSWORD",
                             "GLAB_CLIENT_KEY",
                         ],
                     );
@@ -367,6 +354,24 @@ impl Server {
             } => std::borrow::Cow::Borrowed(base.as_str()),
             _ => std::borrow::Cow::Owned(format!("https://{}", self.host)),
         }
+    }
+}
+
+// glab supplies the base URL along with its credential. Use it only on the selected host.
+fn gitlab_instance_base(host: &str, instance: &str) -> io::Result<String> {
+    let authority = format!("https://{host}");
+    let instance = instance.trim_end_matches('/');
+    if instance.strip_prefix(&authority).is_some_and(|suffix| {
+        suffix.is_empty()
+            || suffix
+                .strip_prefix('/')
+                .is_some_and(|path| valid_path(&format!("{path}/project")))
+    }) {
+        Ok(instance.into())
+    } else {
+        Err(io::Error::other(
+            "GitLab CLI returned an API endpoint outside the selected HTTPS host.",
+        ))
     }
 }
 
@@ -614,6 +619,7 @@ mod tests {
         let server = |host: &str| Server {
             host: host.into(),
             forge: Forge::Github,
+            name: None,
             auth: Auth::Cli,
         };
         assert_eq!(
@@ -624,6 +630,24 @@ mod tests {
             server("github.example").custom_url("user"),
             "https://github.example/api/v3/user"
         );
+    }
+
+    #[test]
+    fn gitlab_credential_is_bound_to_the_selected_https_host() {
+        let host = "code.example";
+        assert_eq!(
+            gitlab_instance_base(host, "https://code.example/gitlab/").unwrap(),
+            "https://code.example/gitlab"
+        );
+        for instance in [
+            "https://other.example/gitlab",
+            "https://code.example.other.example/gitlab",
+            "https://code.example@other.example/gitlab",
+            "http://code.example/gitlab",
+            "https://code.example/../gitlab",
+        ] {
+            assert!(gitlab_instance_base(host, instance).is_err());
+        }
     }
 
     #[test]
