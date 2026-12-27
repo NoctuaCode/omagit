@@ -3744,7 +3744,8 @@ impl App {
             let line = Line::from(vec![
                 Span::styled(head, status_style),
                 Span::styled(icon, icon_style),
-                Span::styled(format!("{badge} "), status_style),
+                // Non-mono Nerd Font glyphs can extend into the next cell.
+                Span::styled(format!(" {badge} "), status_style),
                 Span::styled(name, background),
             ]);
             frame.buffer_mut().set_style(line_area, background);

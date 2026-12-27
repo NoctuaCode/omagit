@@ -504,7 +504,7 @@ fn changes_puts_the_checkout_at_the_top_without_a_host_or_local_row() {
     fixture.git(&["remote", "add", "origin", "https://example.invalid/project"]);
     let mut app = App::new(&fixture.repo);
     let view = screen(&mut app);
-    assert!(view.contains("│›  project"));
+    assert!(view.contains("│›   project"));
     assert!(!view.contains("Local") && !view.contains("example.invalid"));
 }
 
@@ -533,8 +533,8 @@ fn changes_shows_clean_submodules_and_nested_checkouts_with_a_git_icon() {
     let mut app = App::new(&fixture.repo);
     app.sync_preview();
     let view = screen(&mut app);
-    assert!(view.contains(" child-module"));
-    assert!(view.contains("? child-checkout"));
+    assert!(view.contains("  child-module"));
+    assert!(view.contains(" ? child-checkout"));
     assert!(!view.contains("nested.txt"));
     assert!(app.message.is_empty(), "{}", app.message);
 
@@ -542,7 +542,7 @@ fn changes_shows_clean_submodules_and_nested_checkouts_with_a_git_icon() {
     let folded = screen(&mut app);
     assert!(!folded.contains("child-module") && !folded.contains("child-checkout"));
     key(&mut app, KeyCode::Enter);
-    assert!(screen(&mut app).contains(" child-module"));
+    assert!(screen(&mut app).contains("  child-module"));
 }
 
 #[test]
@@ -553,7 +553,9 @@ fn arrows_unfold_folders_enter_children_and_move_back_to_the_parent() {
 
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Right);
-    assert!(screen(&mut app).contains("file.txt"));
+    let view = screen(&mut app);
+    assert!(view.contains("  group"));
+    assert!(view.contains(" ? file.txt"));
     key(&mut app, KeyCode::Right);
     assert!(app.rows[app.cursor].node == super::Node::File("group/file.txt".into()));
     key(&mut app, KeyCode::Left);
