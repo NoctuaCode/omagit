@@ -17,7 +17,7 @@ use crate::{
 
 use super::PanelMatches;
 
-mod editor;
+pub(super) mod editor;
 mod preview;
 use preview::Preview;
 
@@ -182,10 +182,6 @@ impl Variables {
 
     pub(super) fn original_value(&self) -> Option<&str> {
         self.selected_variable()?.value.as_deref()
-    }
-
-    pub(super) fn edit_external(original: Option<&str>) -> io::Result<Option<String>> {
-        editor::edit(original)
     }
 
     pub(super) fn stage_edit(&mut self, value: String) {

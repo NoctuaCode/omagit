@@ -2211,6 +2211,10 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        if self.in_hosted_settings && self.hosted_settings.terminal_editing() {
+            self.hosted_settings.key(key);
+            return false;
+        }
         let which_key = matches!(self.dialog, Some(Dialog::WhichKey));
         let main_screen = self.dialog.is_none()
             && !(self.in_hosted_settings && self.hosted_settings.captures_keys()

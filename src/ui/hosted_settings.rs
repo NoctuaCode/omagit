@@ -26,7 +26,10 @@ use crate::{
 };
 
 mod variables;
-use variables::{LoadedVariables, Variables};
+use variables::{
+    LoadedVariables, Variables,
+    editor::{Editor, TerminalEdit},
+};
 
 const VARIABLES_LABEL: &str = "CI/CD Variables";
 
@@ -92,6 +95,8 @@ pub(super) struct HostedSettings {
     max_detail_scroll: u16,
     draft: Option<String>,
     pending: Option<Job>,
+    terminal_editor: Option<TerminalEdit>,
+    body: Rect,
     status: String,
 }
 
@@ -108,11 +113,16 @@ impl HostedSettings {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.terminal_editor.is_some()
+    }
+
+    pub(super) fn terminal_editing(&self) -> bool {
+        self.terminal_editor.is_some()
     }
 
     pub(super) fn editing(&self) -> bool {
-        self.draft.is_some()
+        self.terminal_editing()
+            || self.draft.is_some()
             || self.variables.as_ref().is_some_and(Variables::editing)
             || matches!(
                 self.pending,
@@ -170,6 +180,14 @@ impl HostedSettings {
     }
 
     pub(super) fn tick(&mut self) -> bool {
+        if let Some(editor) = &mut self.terminal_editor {
+            if let Some(result) = editor.poll() {
+                self.terminal_editor = None;
+                self.finish_variable_edit(result);
+                return true;
+            }
+            return editor.take_dirty();
+        }
         if !self.pending.as_ref().is_some_and(Job::finished) {
             return false;
         }
@@ -211,20 +229,35 @@ impl HostedSettings {
             Job::SaveVariable(job) => {
                 self.status = self.variables.as_mut().unwrap().finish_save(joined(job));
             }
-            Job::EditVariable(job) => match joined(job) {
-                Ok(Some(value)) => {
-                    self.variables.as_mut().unwrap().stage_edit(value);
-                    self.status =
-                        "Review the edited value. Ctrl+S saves to GitLab; Esc discards it.".into();
-                }
-                Ok(None) => self.status = "No changes to save.".into(),
-                Err(error) => self.status = error.to_string(),
-            },
+            Job::EditVariable(job) => self.finish_variable_edit(joined(job)),
         }
         true
     }
 
+    fn finish_variable_edit(&mut self, result: io::Result<Option<String>>) {
+        match result {
+            Ok(Some(value)) => {
+                self.variables.as_mut().unwrap().stage_edit(value);
+                self.status =
+                    "Review the edited value. Ctrl+S saves to GitLab; Esc discards it.".into();
+            }
+            Ok(None) => self.status = "No changes to save.".into(),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) {
+        if let Some(editor) = &self.terminal_editor {
+            if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && key.code == KeyCode::Char('q')
+            {
+                self.terminal_editor = None;
+                self.finish_variable_edit(Ok(None));
+            } else {
+                editor.key(key);
+            }
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -240,9 +273,20 @@ impl HostedSettings {
             {
                 let original = view.original_value().map(str::to_owned);
                 self.status.clear();
-                self.pending = Some(Job::EditVariable(thread::spawn(move || {
-                    Variables::edit_external(original.as_deref())
-                })));
+                match Editor::from_env() {
+                    Ok(editor) if editor.embedded() => {
+                        match TerminalEdit::start(editor, original, self.body) {
+                            Ok(editor) => self.terminal_editor = Some(editor),
+                            Err(error) => self.finish_variable_edit(Err(error)),
+                        }
+                    }
+                    Ok(editor) => {
+                        self.pending = Some(Job::EditVariable(thread::spawn(move || {
+                            editor.edit_desktop(original)
+                        })));
+                    }
+                    Err(error) => self.finish_variable_edit(Err(error)),
+                }
                 return;
             }
             if view.previewing() {
@@ -423,6 +467,10 @@ impl HostedSettings {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        if let Some(editor) = &self.terminal_editor {
+            editor.paste(text);
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -549,6 +597,7 @@ impl HostedSettings {
         base: Style,
         palette: Palette,
     ) {
+        self.body = body;
         let Some(scope) = self.scopes.get(self.scope) else {
             return;
         };
@@ -562,6 +611,7 @@ impl HostedSettings {
             (Some(Job::Load(_) | Job::LoadVariables(_, _)), _) => "Loading…",
             (Some(Job::Save(_) | Job::SaveVariable(_)), _) => "Saving…",
             (Some(Job::EditVariable(_)), _) => "Editor open…",
+            _ if self.terminal_editing() => "Editor open…",
             _ if self.editing() => "Unsaved edit",
             (_, Some(_)) if self.variables.is_some() => "CI/CD Variables",
             (_, Some(snapshot)) if snapshot.editable => "Editable",
@@ -607,6 +657,13 @@ impl HostedSettings {
         };
         if let Some(view) = &mut self.variables {
             view.draw(frame, content, left_width, base, palette);
+            if let Some(editor) = &mut self.terminal_editor
+                && let Err(error) = editor.draw(frame, body, base, palette)
+            {
+                self.terminal_editor = None;
+                self.finish_variable_edit(Err(error));
+                self.draw(frame, body, left_width, base, palette);
+            }
             return;
         }
         let left = left_width.min(content.width / 2);
